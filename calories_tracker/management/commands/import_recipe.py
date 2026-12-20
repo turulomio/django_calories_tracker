@@ -30,7 +30,22 @@ KEY FUNCTIONALITIES & ARCHITECTURE:
      prompts sent to the model (system & user prompt), full LLM `thinking` (chain-of-thought),
      and raw `response` output as it is generated, with automatic fallback for models that
      do not support Ollama's `think` parameter.
-   - Supports multimodal audio and text prompts for precise culinary extraction.
+   - Three-Stage LLM Pipeline & Direct ID-Based Catalog Prompting:
+     * Stage 1 (`extract_recipe_text_from_audio`): When an audio track is available (e.g.,
+       YouTube videos), sends ONLY the audio and minimal video metadata to Ollama in plain-text
+       mode (`format_json=False`, `think=False`, without database catalogs) so the model focuses
+       exclusively on transcribing and extracting the recipe, ingredients, quantities, and steps.
+     * Stage 2 (`parse_recipe_with_llm`): Sends the clean recipe text (text-only, without
+       audio tokens) together with localized `FoodTypes`, `RecipesCategories`, and `MeasuresTypes`
+       catalogs (`id:translated_name`) to generate structured JSON with exact typology IDs and
+       canonical ingredient `product_name` values.
+     * Stage 3 (`select_products_by_context`): For each extracted ingredient, collects ALL
+       similar active products of the target user via `ProductMatcher.find_similar_products`
+       (never stopping at the first match), and then sends only each ingredient's candidate list
+       along with the recipe context (title, summary, steps) to Ollama so it selects the single
+       most contextually appropriate `product_id` (or `null` if none fits).
+     * Logs the exact UTF-8 byte size of every prompt and records/displays the elapsed time of
+       each phase at the end of execution.
    - Resilient Multi-Layer JSON Parser:
      * Strips inline `<think>...</think>` blocks before extracting JSON payloads.
      * Supports `strict=False` parsing for unescaped control chars and newlines in strings.
@@ -78,6 +93,7 @@ KEY FUNCTIONALITIES & ARCHITECTURE:
    - `--username <NAME>`: Username of the user who will own the recipe.
    - `--no-elaboration`: Imports Recipe, Links, Categories, and Files without creating Elaborations.
    - `--show-reasoning`: Prints the prompts sent to the LLM and streams its full reasoning/thinking and raw output in the console.
+   - `--no-think`: Disables model thinking/reasoning mode (`think: false` in Ollama) for faster direct JSON generation.
    - `--timeout <SECONDS>`: Timeout in seconds for Ollama LLM requests (defaults to `settings.OLLAMA_TIMEOUT` or 600).
 """
 
@@ -94,6 +110,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -117,6 +134,8 @@ class OllamaClient:
     """
 
     DEFAULT_TIMEOUT = 600
+    DEFAULT_NUM_PREDICT = 16384
+    DEFAULT_NUM_CTX = 8192
 
     def __init__(
         self,
@@ -124,14 +143,20 @@ class OllamaClient:
         model: str = None,
         timeout: int | float = None,
         show_reasoning: bool = False,
+        num_predict: int = None,
+        num_ctx: int = None,
+        think: bool = None,
     ):
         """
-        Initialize the Ollama client with base URL, model name, timeout, and reasoning display mode.
+        Initialize the Ollama client with base URL, model name, timeout, token/context budget, and reasoning options.
 
         :param base_url: Ollama server URL (defaults to settings.OLLAMA_BASE_URL).
         :param model: Model identifier (defaults to settings.OLLAMA_MODEL).
         :param timeout: Request timeout in seconds (defaults to settings.OLLAMA_TIMEOUT or DEFAULT_TIMEOUT).
         :param show_reasoning: If True, prints the prompts sent to the model and streams its reasoning/thinking and raw output to console.
+        :param num_predict: Max tokens to generate (thinking + response); defaults to settings.OLLAMA_NUM_PREDICT or DEFAULT_NUM_PREDICT.
+        :param num_ctx: Context window size in tokens; defaults to settings.OLLAMA_NUM_CTX or DEFAULT_NUM_CTX.
+        :param think: Optional explicit override for Ollama `think` parameter (True/False); None lets show_reasoning or model default decide.
         :raises ValueError: If the resolved timeout is not a positive number.
         """
         self.base_url = (base_url or getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
@@ -142,6 +167,11 @@ class OllamaClient:
             raise ValueError("Ollama timeout must be a positive number of seconds.")
         self.timeout = resolved_timeout
         self.show_reasoning = bool(show_reasoning)
+        default_num_predict = getattr(settings, "OLLAMA_NUM_PREDICT", self.DEFAULT_NUM_PREDICT)
+        self.num_predict = default_num_predict if num_predict is None else num_predict
+        default_num_ctx = getattr(settings, "OLLAMA_NUM_CTX", self.DEFAULT_NUM_CTX)
+        self.num_ctx = default_num_ctx if num_ctx is None else num_ctx
+        self.think = think
 
     def _execute_request(
         self,
@@ -177,13 +207,22 @@ class OllamaClient:
                 res_json = json.loads(res_body)
                 if res_json.get("error"):
                     raise RuntimeError(f"Ollama returned an error: {res_json['error']}")
-                return res_json.get("response", "")
+                raw_resp = res_json.get("response", "")
+                if not raw_resp.strip() and res_json.get("done_reason") == "length":
+                    raise RuntimeError(
+                        f"Ollama exhausted num_predict ({payload.get('options', {}).get('num_predict')}) "
+                        f"tokens during reasoning and returned an empty response. "
+                        f"Increase settings.OLLAMA_NUM_PREDICT or simplify the prompt."
+                    )
+                return raw_resp
 
             # Streaming mode: read newline-delimited JSON chunks and print reasoning/response live
             response_chunks = []
             in_thinking = False
             in_response = False
+            saw_thinking = False
             printed_end_banner = False
+            done_reason = None
 
             for raw_line in response:
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -198,6 +237,7 @@ class OllamaClient:
                 response_part = chunk.get("response") or ""
 
                 if thinking_part:
+                    saw_thinking = True
                     if not in_thinking:
                         prefix = "\n\n" if in_response else "\n"
                         print(f"{prefix}--- [Ollama: Razonamiento] ---\n", end="", flush=True)
@@ -215,6 +255,7 @@ class OllamaClient:
                     response_chunks.append(response_part)
 
                 if chunk.get("done"):
+                    done_reason = chunk.get("done_reason")
                     if in_thinking or in_response:
                         print("\n--- [Ollama: Fin] ---", flush=True)
                         printed_end_banner = True
@@ -223,13 +264,26 @@ class OllamaClient:
                         duration_s = total_duration / 1e9
                         eval_count = chunk.get("eval_count")
                         stats_suffix = f", tokens generados: {eval_count}" if eval_count is not None else ""
-                        print(f"[Ollama] Tiempo total: {duration_s:.2f}s{stats_suffix}", flush=True)
+                        reason_suffix = f", motivo: {done_reason}" if done_reason else ""
+                        print(f"[Ollama] Tiempo total: {duration_s:.2f}s{stats_suffix}{reason_suffix}", flush=True)
+                    if done_reason == "length":
+                        print(
+                            f"[Ollama] ⚠ La generación alcanzó el límite num_predict={payload.get('options', {}).get('num_predict')} tokens.",
+                            flush=True,
+                        )
                     break
 
             if (in_thinking or in_response) and not printed_end_banner:
                 print("\n--- [Ollama: Fin] ---", flush=True)
 
-            return "".join(response_chunks)
+            raw_resp = "".join(response_chunks)
+            if not raw_resp.strip() and saw_thinking and done_reason == "length":
+                raise RuntimeError(
+                    f"Ollama exhausted num_predict ({payload.get('options', {}).get('num_predict')}) "
+                    f"tokens during reasoning and returned an empty response. "
+                    f"Increase settings.OLLAMA_NUM_PREDICT or simplify the prompt."
+                )
+            return raw_resp
 
     def generate(
         self,
@@ -239,6 +293,7 @@ class OllamaClient:
         audio_base64: str = None,
         timeout: int | float = None,
         show_reasoning: bool = None,
+        think: bool = None,
     ) -> dict | str:
         """
         Send a generation request to the Ollama server.
@@ -249,6 +304,7 @@ class OllamaClient:
         :param audio_base64: Optional base64 encoded audio track to send to Ollama.
         :param timeout: Optional per-call timeout override in seconds.
         :param show_reasoning: Optional per-call override to print sent prompts and stream reasoning/raw output to console.
+        :param think: Optional per-call override for Ollama `think` parameter (True/False).
         :return: Parsed JSON dict if format_json is True, otherwise response string.
         :raises ValueError: If `timeout` override is not a positive number.
         :raises RuntimeError: On timeout, network error, or Ollama execution failure.
@@ -257,6 +313,7 @@ class OllamaClient:
         if effective_timeout <= 0:
             raise ValueError("Ollama timeout must be a positive number of seconds.")
         effective_show_reasoning = self.show_reasoning if show_reasoning is None else bool(show_reasoning)
+        effective_think = self.think if think is None else think
 
         endpoint = f"{self.base_url}/api/generate"
         payload = {
@@ -264,11 +321,17 @@ class OllamaClient:
             "prompt": prompt,
             "stream": effective_show_reasoning,
             "options": {
-                "temperature": 0.1,
-                "num_predict": 4096,
+                # Moderate temperature + repeat_penalty prevents verbatim thinking loops on long prompts/audio
+                "temperature": 0.4,
+                "repeat_penalty": 1.15,
+                "repeat_last_n": 256,
+                "num_predict": self.num_predict,
+                "num_ctx": self.num_ctx,
             },
         }
-        if effective_show_reasoning:
+        if effective_think is not None:
+            payload["think"] = bool(effective_think)
+        elif effective_show_reasoning:
             # Explicitly request reasoning traces for thinking-capable models; falls back cleanly on HTTP 400
             payload["think"] = True
         if system_prompt:
@@ -282,9 +345,15 @@ class OllamaClient:
         if effective_show_reasoning:
             # Print prompts once before executing the request so retries do not duplicate console output
             if system_prompt:
-                print("\n--- [Ollama: System Prompt] ---", flush=True)
+                print(
+                    f"\n--- [Ollama: System Prompt] ({len(system_prompt.encode('utf-8'))} bytes) ---",
+                    flush=True,
+                )
                 print(system_prompt, flush=True)
-            print("\n--- [Ollama: Prompt] ---", flush=True)
+            print(
+                f"\n--- [Ollama: Prompt] ({len(prompt.encode('utf-8'))} bytes) ---",
+                flush=True,
+            )
             print(prompt, flush=True)
             if audio_base64:
                 print(f"[Ollama: Audio adjunto: {len(audio_base64)} caracteres en Base64]", flush=True)
@@ -303,8 +372,8 @@ class OllamaClient:
             except Exception:
                 pass
 
-            # Non-thinking Ollama models reject `"think": True` with HTTP 400; retry with standard streaming
-            if effective_show_reasoning and payload.get("think") and e.code == 400 and "think" in error_body.lower():
+            # Non-thinking Ollama models reject `"think"` with HTTP 400; retry without it
+            if "think" in payload and e.code == 400 and "think" in error_body.lower():
                 print(
                     f"[Ollama] ℹ El modelo '{self.model}' no soporta el parámetro 'think'; "
                     f"reintentando en modo streaming estándar...",
@@ -528,7 +597,13 @@ class OllamaClient:
         if m_comm:
             data["comment"] = m_comm.group(1).replace(r'\"', '"').strip()
 
-        # Food Type
+        # Food Type (ID or legacy string)
+        m_ft_id = re.search(r'"food_type_id"\s*:\s*(\d+)', text)
+        if m_ft_id:
+            try:
+                data["food_type_id"] = int(m_ft_id.group(1))
+            except ValueError:
+                pass
         m_ft = re.search(r'"food_type"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
         if m_ft:
             data["food_type"] = m_ft.group(1).replace(r'\"', '"').strip()
@@ -550,7 +625,10 @@ class OllamaClient:
             if m_steps_block:
                 data["steps"] = m_steps_block.group(1).strip().strip('"')
 
-        # Categories
+        # Categories (IDs or legacy names)
+        m_cat_ids = re.search(r'"category_ids"\s*:\s*\[(.*?)\]', text, re.DOTALL)
+        if m_cat_ids:
+            data["category_ids"] = [int(cid) for cid in re.findall(r'\d+', m_cat_ids.group(1))]
         m_cats = re.search(r'"categories"\s*:\s*\[(.*?)\]', text, re.DOTALL)
         if m_cats:
             cat_items = re.findall(r'"([^"]+)"', m_cats.group(1))
@@ -562,6 +640,10 @@ class OllamaClient:
             ing_blocks = re.findall(r'\{([^{}]+)\}', m_ings.group(1))
             for block in ing_blocks:
                 ing_obj = {}
+                pid_m = re.search(r'"product_id"\s*:\s*(null|\d+)', block, re.IGNORECASE)
+                if pid_m:
+                    pid_raw = pid_m.group(1).lower()
+                    ing_obj["product_id"] = None if pid_raw == "null" else int(pid_raw)
                 name_m = re.search(r'"name"\s*:\s*"((?:[^"\\]|\\.)*)"', block)
                 if name_m:
                     ing_obj["name"] = name_m.group(1).replace(r'\"', '"').strip()
@@ -571,13 +653,16 @@ class OllamaClient:
                         ing_obj["amount"] = float(amt_m.group(1))
                     except ValueError:
                         ing_obj["amount"] = 100
+                mid_m = re.search(r'"measure_type_id"\s*:\s*(\d+)', block)
+                if mid_m:
+                    ing_obj["measure_type_id"] = int(mid_m.group(1))
                 unit_m = re.search(r'"unit"\s*:\s*"((?:[^"\\]|\\.)*)"', block)
                 if unit_m:
                     ing_obj["unit"] = unit_m.group(1).strip()
                 comm_m = re.search(r'"comment"\s*:\s*"((?:[^"\\]|\\.)*)"', block)
                 if comm_m:
                     ing_obj["comment"] = comm_m.group(1).replace(r'\"', '"').strip()
-                if ing_obj.get("name"):
+                if ing_obj.get("name") or ing_obj.get("product_id") is not None:
                     data["ingredients"].append(ing_obj)
 
         return data
@@ -1184,6 +1269,73 @@ class ProductMatcher:
         matched_product = best_candidate if best_score >= min_threshold else None
         return matched_product, best_score, best_candidate
 
+    @classmethod
+    def find_similar_products(
+        cls,
+        search_terms: list[str] | str,
+        candidate_products,
+        threshold: float = None,
+        max_candidates: int = 15,
+    ) -> list[tuple[models.Products, float]]:
+        """
+        Find ALL similar candidate products for an ingredient without stopping at the first match.
+
+        Evaluates every candidate product against localized `fullname()`, localized `_(name)`,
+        and raw `name` for each search term, keeping the maximum similarity score per product.
+        Returns all products meeting `threshold`, sorted by score descending (then product ID).
+
+        :param search_terms: Ingredient string or list of strings (e.g., [canonical_name, full_description]).
+        :param candidate_products: Iterable / QuerySet of target user's active Products.
+        :param threshold: Minimum similarity score (0.0-1.0). Defaults to `min(get_confidence_threshold(), 0.65)`.
+        :param max_candidates: Maximum number of top similar products to return per ingredient.
+        :return: List of `(product, score)` tuples sorted by score descending.
+        """
+        if isinstance(search_terms, str):
+            terms = [search_terms.strip()] if search_terms.strip() else []
+        else:
+            terms = [str(t).strip() for t in search_terms if t and str(t).strip()]
+
+        if not terms:
+            return []
+
+        min_threshold = threshold if threshold is not None else min(cls.get_confidence_threshold(), 0.65)
+        scored_matches: list[tuple[models.Products, float]] = []
+
+        for product in candidate_products:
+            raw_name = getattr(product, "name", "")
+            if not raw_name or not raw_name.strip():
+                continue
+
+            # Build deduplicated candidate labels (localized fullname, localized base name, raw name)
+            labels = []
+            try:
+                full_label = product.fullname()
+                if full_label and full_label.strip():
+                    labels.append(full_label.strip())
+            except Exception:
+                pass
+            loc_label = _(raw_name).strip()
+            if loc_label and loc_label not in labels:
+                labels.append(loc_label)
+            if raw_name.strip() not in labels:
+                labels.append(raw_name.strip())
+
+            best_product_score = 0.0
+            for term in terms:
+                for label in labels:
+                    score = cls.calculate_confidence(term, label)
+                    if score > best_product_score:
+                        best_product_score = score
+
+            if best_product_score >= min_threshold:
+                scored_matches.append((product, best_product_score))
+
+        # Sort by highest similarity first, then deterministic product ID order
+        scored_matches.sort(key=lambda item: (-item[1], getattr(item[0], "pk", 0) or 0))
+        if max_candidates and len(scored_matches) > max_candidates:
+            return scored_matches[:max_candidates]
+        return scored_matches
+
 
 class RecipeImporter:
     """
@@ -1233,6 +1385,7 @@ class RecipeImporter:
         locale: str = "es",
         timeout: int | float = None,
         show_reasoning: bool = False,
+        think: bool = None,
     ):
         """
         Initialize the recipe importer.
@@ -1241,9 +1394,10 @@ class RecipeImporter:
         :param locale: Default locale/language code for imports and translations (default: "es").
         :param timeout: Optional Ollama request timeout in seconds (defaults to settings.OLLAMA_TIMEOUT or 600).
         :param show_reasoning: If True, streams full LLM reasoning and raw output to the console.
+        :param think: Optional explicit override for Ollama `think` parameter (True/False).
         :raises ValueError: If `timeout` is provided and not a positive number.
         """
-        self.client = ollama_client or OllamaClient(timeout=timeout, show_reasoning=show_reasoning)
+        self.client = ollama_client or OllamaClient(timeout=timeout, show_reasoning=show_reasoning, think=think)
         if ollama_client is not None:
             if timeout is not None:
                 if timeout <= 0:
@@ -1251,32 +1405,44 @@ class RecipeImporter:
                 self.client.timeout = timeout
             if show_reasoning:
                 self.client.show_reasoning = True
+            if think is not None:
+                self.client.think = think
         self.locale = locale or "es"
         self.show_reasoning = self.client.show_reasoning
+        self.phase_timings: dict[str, float | None] = {
+            "phase1_audio_seconds": None,
+            "phase2_catalog_json_seconds": None,
+            "phase3_product_selection_seconds": None,
+            "total_llm_seconds": 0.0,
+        }
 
-    def parse_recipe_with_llm(
+    def extract_recipe_text_from_audio(
         self,
-        content_text: str,
-        audio_base64: str = None,
-        user: User = None,
+        audio_base64: str,
+        context_text: str = "",
         locale: str = None,
         timeout: int | float = None,
         show_reasoning: bool = None,
-    ) -> dict:
+    ) -> str:
         """
-        Send recipe text and optional audio to Ollama and obtain structured JSON.
+        Stage 1 of the two-stage multimodal pipeline: transcribe and extract recipe details
+        (title, ingredients with quantities, servings, and steps) from a Base64-encoded audio
+        track in plain text, without injecting database catalogs or strict JSON constraints.
 
-        :param content_text: Plain text extracted from URL, transcript, or document.
-        :param audio_base64: Optional base64 encoded audio track.
-        :param user: Optional target user to provide user-specific products hint to LLM.
-        :param locale: Optional locale override (defaults to self.locale).
+        Running audio extraction independently keeps the multimodal context small and focused,
+        allowing Stage 2 (`parse_recipe_with_llm`) to perform text-only catalog ID mapping
+        faster and with higher accuracy.
+
+        :param audio_base64: Base64-encoded audio track extracted from the recipe video.
+        :param context_text: Optional video metadata (title, description, partial subtitles).
+        :param locale: Optional locale override (defaults to `self.locale`).
         :param timeout: Optional Ollama timeout override in seconds.
-        :param show_reasoning: Optional override to stream LLM reasoning and raw output to console.
-        :return: Parsed dictionary with recipe attributes.
+        :param show_reasoning: Optional override to stream prompts and output to console.
+        :return: Clean plain-text recipe summary extracted from the audio in the target language.
         """
-        # Truncate content text if excessively large to stay within context
-        truncated_text = content_text[:12000]
-        loc = (locale or self.locale or "es").split("_")[0].lower()
+        raw_loc = locale or self.locale or "es"
+        translation.activate(raw_loc)
+        loc = raw_loc.split("_")[0].lower()
         lang_map = {
             "es": "Spanish",
             "en": "English",
@@ -1290,76 +1456,444 @@ class RecipeImporter:
         effective_timeout = self.client.timeout if timeout is None else timeout
         effective_show_reasoning = self.client.show_reasoning if show_reasoning is None else bool(show_reasoning)
         reasoning_info = ", razonamiento: sí" if effective_show_reasoning else ""
-        print(
-            f"[Ollama] Enviando contenido al LLM (modelo: '{self.client.model}', idioma: {lang_name}, "
-            f"timeout: {effective_timeout}s{reasoning_info})...",
-            flush=True,
-        )
-        if audio_base64:
-            print("[Ollama] Adjuntando pista de audio codificada en Base64...", flush=True)
+
+        # Keep video metadata minimal in Stage 1 so the model focuses strictly on the audio track
+        short_context = (context_text or "")[:1500]
 
         system_prompt = (
-            f"You are a professional culinary assistant. Your task is to analyze the provided text and audio, "
-            f"summarize the recipe clearly and concisely in {lang_name}, and extract recipe information into a strict JSON format.\n"
-            "Respond ONLY with valid JSON conforming to the requested schema. Do not include markdown formatting outside the JSON."
+            f"Extract the recipe from the audio in {lang_name} as concise plain text (no JSON, no intro). "
+            "List only: Title, Diners, Ingredients (quantity, unit, name), and short numbered Steps."
         )
-
-        existing_categories = list(models.RecipesCategories.objects.values_list("name", flat=True))
-        if existing_categories:
-            cats_sample = ", ".join(f"'{c}'" for c in existing_categories[:30])
-            cats_prompt_line = f"- \"categories\": (array of strings) List of categories chosen ONLY from available ones (e.g. [{cats_sample}]).\n"
-        else:
-            cats_prompt_line = "- \"categories\": (array of strings) List of suitable recipe categories.\n"
-
-        user_products = []
-        if user:
-            user_products = list(
-                models.Products.objects.filter(user=user, obsolete=False)
-                .exclude(name__isnull=True)
-                .exclude(name__exact="")
-                .values_list("name", flat=True)[:50]
-            )
-        if user_products:
-            prod_sample = ", ".join(f"'{p}'" for p in user_products)
-            ing_prompt_line = f"- \"ingredients\": (array of objects) Whenever possible, match ingredient names with user's available products: [{prod_sample}]. Each object must have:\n"
-        else:
-            ing_prompt_line = (
-                "- \"ingredients\": (array of objects) Extract all ingredients. For 'product_name', provide the canonical, singular, base grocery product name "
-                f"in {lang_name} (e.g. 'Cebolla', 'Pechuga de pollo', 'Aceite de oliva virgen extra', 'Sal', 'Huevo', 'Ajo'), stripping culinary preparations or cuts. "
-                "Each object must have:\n"
-            )
 
         prompt = (
-            f"Analyze the following text, summarize the recipe clearly and concisely in {lang_name}, and extract the recipe information into a single JSON object with these exact keys:\n"
-            f"- \"name\": (string) Recipe title in {lang_name}.\n"
-            f"- \"comment\": (string) Concise summary or description of the recipe in {lang_name}.\n"
-            "- \"food_type\": (string) Main category (e.g., 'Homemade food', 'Meat', 'Fish', 'Vegetables', 'Pasta', 'Bakery', 'Eggs', 'Dessert').\n"
-            f"{cats_prompt_line}"
-            "- \"diners\": (integer) Number of servings/diners (default 4 if not specified).\n"
-            f"{ing_prompt_line}"
-            f"    - \"name\": (string) Full ingredient description (e.g. '2 cebollas medianas picadas').\n"
-            f"    - \"product_name\": (string) Base food/product name in {lang_name} (e.g. 'Cebolla', 'Pechuga de pollo', 'Arroz redondo').\n"
-            "    - \"amount\": (number) Numeric quantity needed.\n"
-            "    - \"unit\": (string) Unit of measure ('g', 'ml', 'tbsp', 'tsp', 'cup', 'unit').\n"
-            "    - \"comment\": (string) Preparation notes (e.g., 'chopped', 'diced', 'peeled', 'at room temperature').\n"
-            f"- \"steps\": (string) Summarized, concise, step-by-step preparation instructions in {lang_name} in Markdown format.\n\n"
-            f"Recipe source text:\n{truncated_text}\n"
+            f"Extract the recipe from the audio in {lang_name} (be brief and direct):\n"
+            "- Title\n"
+            "- Diners (if mentioned)\n"
+            "- Ingredients (exact quantity, unit, name)\n"
+            "- Short numbered steps\n\n"
+            f"Metadata:\n{short_context}\n"
         )
 
+        system_prompt_bytes = len(system_prompt.encode("utf-8"))
+        user_prompt_bytes = len(prompt.encode("utf-8"))
+        total_prompt_bytes = system_prompt_bytes + user_prompt_bytes
+
+        print(
+            f"[Ollama][Paso 1/2 - Audio] Extrayendo receta del audio (modelo: '{self.client.model}', "
+            f"idioma: {lang_name}, timeout: {effective_timeout}s{reasoning_info})...",
+            flush=True,
+        )
+        print(
+            f"[Ollama][Paso 1/2 - Audio] Tamaño del prompt: {total_prompt_bytes} bytes "
+            f"(system: {system_prompt_bytes} bytes, prompt: {user_prompt_bytes} bytes; "
+            f"audio Base64: {len(audio_base64)} caracteres)",
+            flush=True,
+        )
+
+        # Disable chain-of-thought thinking in Stage 1 for fast, direct audio transcription
+        # unless explicitly overridden; still streams output when show_reasoning is True.
         generate_kwargs = {
             "prompt": prompt,
             "system_prompt": system_prompt,
-            "format_json": True,
+            "format_json": False,
             "audio_base64": audio_base64,
+            "think": False,
         }
         if timeout is not None:
             generate_kwargs["timeout"] = timeout
         if show_reasoning is not None:
             generate_kwargs["show_reasoning"] = show_reasoning
 
+        stage1_start = time.perf_counter()
+        extracted_audio_text = self.client.generate(**generate_kwargs)
+        stage1_elapsed = time.perf_counter() - stage1_start
+        self.phase_timings["phase1_audio_seconds"] = stage1_elapsed
+
+        extracted_audio_text = str(extracted_audio_text or "").strip()
+        if extracted_audio_text:
+            print(
+                f"[Ollama][Paso 1/2 - Audio] ✓ Receta extraída del audio "
+                f"({len(extracted_audio_text)} caracteres) en {stage1_elapsed:.2f}s",
+                flush=True,
+            )
+        else:
+            print(
+                f"[Ollama][Paso 1/2 - Audio] ⚠ No se obtuvo texto del audio ({stage1_elapsed:.2f}s); "
+                "se continuará con los metadatos disponibles",
+                flush=True,
+            )
+        return extracted_audio_text
+
+    def select_products_by_context(
+        self,
+        recipe_data: dict,
+        user: User,
+        locale: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = None,
+    ) -> dict:
+        """
+        Stage 3 of the recipe import pipeline: collect ALL similar user products for each
+        extracted ingredient (never stopping at the first match) and use Ollama to choose
+        the single most appropriate `product_id` per ingredient given the full recipe context.
+
+        :param recipe_data: Structured recipe dictionary produced by Stage 2.
+        :param user: Target user whose active products will be searched (strict user isolation).
+        :param locale: Optional locale override (defaults to `self.locale`).
+        :param timeout: Optional Ollama timeout override in seconds.
+        :param show_reasoning: Optional override to stream prompts and output to console.
+        :return: Updated `recipe_data` dictionary with `product_id` populated on each ingredient.
+        """
+        if not isinstance(recipe_data, dict) or not user:
+            return recipe_data
+
+        ingredients = recipe_data.get("ingredients")
+        if not isinstance(ingredients, list) or not ingredients:
+            return recipe_data
+
+        raw_loc = locale or self.locale or "es"
+        translation.activate(raw_loc)
+        loc = raw_loc.split("_")[0].lower()
+        lang_map = {
+            "es": "Spanish",
+            "en": "English",
+            "fr": "French",
+            "de": "German",
+            "it": "Italian",
+            "pt": "Portuguese",
+        }
+        lang_name = lang_map.get(loc, "Spanish" if loc.startswith("es") else "English")
+
+        user_products = list(
+            models.Products.objects.filter(user=user, obsolete=False)
+            .select_related("companies")
+            .exclude(name__isnull=True)
+            .exclude(name__exact="")
+            .exclude(name__regex=r"^\s*$")
+            .order_by("id")
+        )
+        if not user_products:
+            return recipe_data
+
+        # Step 3a: Collect ALL similar candidates per ingredient (never stopping at first match)
+        ingredient_candidates: dict[int, list[tuple[models.Products, float]]] = {}
+        print(
+            f"[Ollama][Paso 3/3 - Selección contextual] Buscando todos los productos similares "
+            f"para {len(ingredients)} ingredientes entre {len(user_products)} productos del usuario...",
+            flush=True,
+        )
+
+        for idx, ing in enumerate(ingredients):
+            if not isinstance(ing, dict):
+                continue
+            search_terms = [
+                str(ing.get("product_name", "")).strip(),
+                str(ing.get("name", "")).strip(),
+            ]
+            similar = ProductMatcher.find_similar_products(search_terms, user_products)
+            if similar:
+                ingredient_candidates[idx] = similar
+                cand_summary = ", ".join(
+                    f"{prod.id}:{prod.fullname()} ({int(score * 100)}%)" for prod, score in similar
+                )
+                label = search_terms[0] or search_terms[1]
+                print(
+                    f"  [Candidatos][{idx}] '{label}' -> {len(similar)} similares: [{cand_summary}]",
+                    flush=True,
+                )
+            else:
+                ing["product_id"] = None
+
+        if not ingredient_candidates:
+            print(
+                "[Ollama][Paso 3/3 - Selección contextual] ℹ No se encontraron productos similares "
+                "para ningún ingrediente; omitiendo consulta contextual al LLM.",
+                flush=True,
+            )
+            return recipe_data
+
+        # Step 3b: Ask Ollama to pick the single best product_id per ingredient given the recipe context
+        effective_timeout = self.client.timeout if timeout is None else timeout
+        effective_show_reasoning = self.client.show_reasoning if show_reasoning is None else bool(show_reasoning)
+        reasoning_info = ", razonamiento: sí" if effective_show_reasoning else ""
+
+        system_prompt = (
+            f"Pick the single best `product_id` per ingredient in {lang_name} based on recipe context. "
+            "Return ONLY JSON `{\"selections\":[{\"index\":int,\"product_id\":int|null}]}`. "
+            "Use ONLY an ID from each ingredient's Candidates, or null if none fits."
+        )
+
+        ingredients_lines = []
+        for idx, candidates in ingredient_candidates.items():
+            ing = ingredients[idx]
+            cand_list_str = "; ".join(f"{prod.id}:{prod.fullname()}" for prod, _score in candidates)
+            ing_desc = str(ing.get("name", "")).strip()
+            ing_comment = str(ing.get("comment", "")).strip()
+            suffix = f" ({ing_comment})" if ing_comment else ""
+            ingredients_lines.append(f"[{idx}] {ing_desc}{suffix} -> [{cand_list_str}]")
+
+        recipe_title = str(recipe_data.get("name", "")).strip()
+        recipe_comment = str(recipe_data.get("comment", "")).strip()
+        recipe_steps = str(recipe_data.get("steps", "")).strip()[:600]
+
+        prompt = (
+            f"Recipe: {recipe_title}. {recipe_comment}\n"
+            f"Steps: {recipe_steps}\n\n"
+            "Choose the best `product_id` from each `[idx]` candidate list (or null). Output JSON directly:\n"
+            + "\n".join(ingredients_lines)
+            + "\n"
+        )
+
+        system_prompt_bytes = len(system_prompt.encode("utf-8"))
+        user_prompt_bytes = len(prompt.encode("utf-8"))
+        total_prompt_bytes = system_prompt_bytes + user_prompt_bytes
+
+        print(
+            f"[Ollama][Paso 3/3 - Selección contextual] Enviando candidatos al LLM "
+            f"(modelo: '{self.client.model}', timeout: {effective_timeout}s{reasoning_info})...",
+            flush=True,
+        )
+        print(
+            f"[Ollama][Paso 3/3 - Selección contextual] Tamaño del prompt: {total_prompt_bytes} bytes "
+            f"(system: {system_prompt_bytes} bytes, prompt: {user_prompt_bytes} bytes; "
+            f"ingredientes con candidatos: {len(ingredient_candidates)})",
+            flush=True,
+        )
+
+        # Disable thinking in Stage 3 so candidate disambiguation returns JSON in seconds
+        generate_kwargs = {
+            "prompt": prompt,
+            "system_prompt": system_prompt,
+            "format_json": True,
+            "audio_base64": None,
+            "think": False,
+        }
+        if timeout is not None:
+            generate_kwargs["timeout"] = timeout
+        if show_reasoning is not None:
+            generate_kwargs["show_reasoning"] = show_reasoning
+
+        stage3_start = time.perf_counter()
+        selection_result = self.client.generate(**generate_kwargs)
+        stage3_elapsed = time.perf_counter() - stage3_start
+        self.phase_timings["phase3_product_selection_seconds"] = stage3_elapsed
+        self.phase_timings["total_llm_seconds"] = (
+            (self.phase_timings["phase1_audio_seconds"] or 0.0)
+            + (self.phase_timings["phase2_catalog_json_seconds"] or 0.0)
+            + stage3_elapsed
+        )
+
+        # Map validated selections back onto each ingredient (strictly within each ingredient's candidate IDs)
+        selections_by_index: dict[int, int | None] = {}
+        if isinstance(selection_result, dict):
+            raw_selections = selection_result.get("selections", [])
+            if isinstance(raw_selections, list):
+                for item in raw_selections:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_idx = item.get("index")
+                    if raw_idx is None or isinstance(raw_idx, bool):
+                        continue
+                    try:
+                        parsed_idx = int(raw_idx)
+                    except (ValueError, TypeError):
+                        continue
+                    if parsed_idx not in ingredient_candidates:
+                        continue
+
+                    raw_pid = item.get("product_id")
+                    if raw_pid is None:
+                        selections_by_index[parsed_idx] = None
+                    elif not isinstance(raw_pid, bool):
+                        try:
+                            parsed_pid = int(raw_pid)
+                            allowed_ids = {prod.pk for prod, _score in ingredient_candidates[parsed_idx]}
+                            if parsed_pid in allowed_ids:
+                                selections_by_index[parsed_idx] = parsed_pid
+                        except (ValueError, TypeError):
+                            pass
+
+        for idx, candidates in ingredient_candidates.items():
+            if idx in selections_by_index:
+                chosen_id = selections_by_index[idx]
+                ingredients[idx]["product_id"] = chosen_id
+            else:
+                # Defensive fallback if LLM omitted an index: only pick top candidate if >= strict threshold
+                top_prod, top_score = candidates[0]
+                ingredients[idx]["product_id"] = (
+                    top_prod.pk if top_score >= ProductMatcher.get_confidence_threshold() else None
+                )
+
+        print(
+            f"[Ollama][Paso 3/3 - Selección contextual] ✓ Selección completada para "
+            f"{len(ingredient_candidates)} ingredientes en {stage3_elapsed:.2f}s",
+            flush=True,
+        )
+        return recipe_data
+
+    def parse_recipe_with_llm(
+        self,
+        content_text: str,
+        audio_base64: str = None,
+        user: User = None,
+        locale: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = None,
+    ) -> dict:
+        """
+        Analyze recipe content with Ollama and obtain structured JSON mapped to database IDs.
+
+        Executes up to three focused stages:
+        1. `extract_recipe_text_from_audio` (when `audio_base64` is provided): standalone multimodal
+           request (audio + minimal metadata, no catalogs) to transcribe and extract the recipe into
+           clean plain text.
+        2. Recipe & Typologies JSON extraction (text-only): sends the recipe text together with all
+           localized `FoodTypes`, `RecipesCategories`, and `MeasuresTypes` catalogs (`id:name`) to
+           obtain structured JSON with typology IDs and canonical ingredient names.
+        3. `select_products_by_context` (when `user` is provided): collects ALL similar active
+           products of the user for each ingredient (never stopping at the first match) and asks
+           Ollama to select the single most contextually appropriate `product_id` per ingredient.
+
+        :param content_text: Plain text extracted from URL, transcript, or document.
+        :param audio_base64: Optional base64 encoded audio track.
+        :param user: Optional target user to perform multi-candidate contextual product selection.
+        :param locale: Optional locale override (defaults to self.locale).
+        :param timeout: Optional Ollama timeout override in seconds.
+        :param show_reasoning: Optional override to stream LLM reasoning and raw output to console.
+        :return: Parsed dictionary with recipe attributes, typology IDs, and selected `product_id`s.
+        """
+        raw_loc = locale or self.locale or "es"
+        translation.activate(raw_loc)
+        loc = raw_loc.split("_")[0].lower()
+        lang_map = {
+            "es": "Spanish",
+            "en": "English",
+            "fr": "French",
+            "de": "German",
+            "it": "Italian",
+            "pt": "Portuguese",
+        }
+        lang_name = lang_map.get(loc, "Spanish" if loc.startswith("es") else "English")
+
+        # Reset per-import LLM phase timing metrics
+        self.phase_timings = {
+            "phase1_audio_seconds": None,
+            "phase2_catalog_json_seconds": None,
+            "phase3_product_selection_seconds": None,
+            "total_llm_seconds": 0.0,
+        }
+
+        # Stage 1: If audio is provided, extract recipe text independently before catalog mapping
+        stage_prefix = "[Ollama][Paso 2/3 - Receta y tipologías]" if audio_base64 else "[Ollama][Paso 1/2 - Receta y tipologías]"
+        source_text_for_json = content_text
+        if audio_base64:
+            audio_recipe_text = self.extract_recipe_text_from_audio(
+                audio_base64=audio_base64,
+                context_text=content_text,
+                locale=raw_loc,
+                timeout=timeout,
+                show_reasoning=show_reasoning,
+            )
+            if audio_recipe_text:
+                # Prioritize the clean recipe extracted from audio; keep metadata minimal to avoid noise
+                source_text_for_json = (
+                    f"Recipe from audio:\n{audio_recipe_text}\n\n"
+                    f"Metadata:\n{(content_text or '')[:800]}"
+                )
+
+        # Keep source text compact for fast prompt evaluation
+        truncated_text = source_text_for_json[:6000]
+
+        effective_timeout = self.client.timeout if timeout is None else timeout
+        effective_show_reasoning = self.client.show_reasoning if show_reasoning is None else bool(show_reasoning)
+        reasoning_info = ", razonamiento: sí" if effective_show_reasoning else ""
+
+        system_prompt = (
+            f"Extract the recipe into ONE compact valid JSON object in {lang_name}. "
+            "Use exact numeric IDs from the catalogs. Be brief and direct."
+        )
+
+        # Fetch all typology catalogs with localized names for direct ID selection
+        food_types = list(models.FoodTypes.objects.all().order_by("id"))
+        existing_categories = list(models.RecipesCategories.objects.all().order_by("id"))
+        measures_types = list(models.MeasuresTypes.objects.all().order_by("id"))
+
+        food_types_catalog = "; ".join(f"{ft.id}:{_(ft.name)}" for ft in food_types)
+        categories_catalog = "; ".join(f"{cat.id}:{_(cat.name)}" for cat in existing_categories)
+        measures_catalog = "; ".join(f"{mt.id}:{mt.localname()}" for mt in measures_types)
+
+        catalogs_section = (
+            f"AVAILABLE CATALOGS ({lang_name}, `id:name`, use exact IDs only):\n"
+            f"- Food Types: [{food_types_catalog}]\n"
+            f"- Recipe Categories: [{categories_catalog}]\n"
+            f"- Measure Types: [{measures_catalog}]\n\n"
+        )
+
+        prompt = (
+            f"Extract into JSON in {lang_name} (single pass, brief):\n"
+            "- \"name\": title\n"
+            "- \"comment\": 1-sentence summary\n"
+            "- \"food_type_id\": int from Food Types\n"
+            "- \"category_ids\": int[] from Recipe Categories\n"
+            "- \"diners\": int (default 4)\n"
+            "- \"ingredients\": [{ \"name\", \"product_name\" (canonical singular base product), \"amount\" (number in measure_type_id; convert kg->g, L->ml, units->estimated g/ml), \"measure_type_id\" (int from Measure Types), \"comment\" }] — strictly ONE product, ONE measure, ONE amount per entry\n"
+            "- \"steps\": concise numbered Markdown steps\n\n"
+            f"{catalogs_section}"
+            f"Source:\n{truncated_text}\n"
+        )
+
+        system_prompt_bytes = len(system_prompt.encode("utf-8"))
+        user_prompt_bytes = len(prompt.encode("utf-8"))
+        total_prompt_bytes = system_prompt_bytes + user_prompt_bytes
+
+        print(
+            f"{stage_prefix} Enviando contenido al LLM (modelo: '{self.client.model}', idioma: {lang_name}, "
+            f"timeout: {effective_timeout}s{reasoning_info})...",
+            flush=True,
+        )
+        print(
+            f"{stage_prefix} Tamaño del prompt: {total_prompt_bytes} bytes "
+            f"(system: {system_prompt_bytes} bytes, prompt: {user_prompt_bytes} bytes; "
+            f"catálogos: {len(food_types)} tipos, {len(existing_categories)} categorías, "
+            f"{len(measures_types)} medidas)",
+            flush=True,
+        )
+
+        # Stage 2 is always text-only (audio was already transcribed in Stage 1 when present)
+        generate_kwargs = {
+            "prompt": prompt,
+            "system_prompt": system_prompt,
+            "format_json": True,
+            "audio_base64": None,
+        }
+        if timeout is not None:
+            generate_kwargs["timeout"] = timeout
+        if show_reasoning is not None:
+            generate_kwargs["show_reasoning"] = show_reasoning
+
+        stage2_start = time.perf_counter()
         result_json = self.client.generate(**generate_kwargs)
+        stage2_elapsed = time.perf_counter() - stage2_start
+        self.phase_timings["phase2_catalog_json_seconds"] = stage2_elapsed
+        self.phase_timings["total_llm_seconds"] = (
+            (self.phase_timings["phase1_audio_seconds"] or 0.0) + stage2_elapsed
+        )
+
         if isinstance(result_json, dict):
-            print(f"[Ollama] ✓ Respuesta estructurada recibida: '{result_json.get('name')}' ({len(result_json.get('ingredients', []))} ingredientes)", flush=True)
+            print(
+                f"{stage_prefix} ✓ Respuesta estructurada recibida: '{result_json.get('name')}' "
+                f"({len(result_json.get('ingredients', []))} ingredientes) en {stage2_elapsed:.2f}s",
+                flush=True,
+            )
+            # Stage 3: Collect ALL similar user products per ingredient and select best by recipe context
+            if user and result_json.get("ingredients"):
+                result_json = self.select_products_by_context(
+                    recipe_data=result_json,
+                    user=user,
+                    locale=raw_loc,
+                    timeout=timeout,
+                    show_reasoning=show_reasoning,
+                )
         return result_json
 
     @transaction.atomic
@@ -1384,13 +1918,29 @@ class RecipeImporter:
         loc = locale or self.locale or "es"
         translation.activate(loc)
 
-        # Resolve FoodType
-        food_type_name = recipe_data.get("food_type", "Homemade food")
-        food_type = (
-            models.FoodTypes.objects.filter(name__icontains=food_type_name).first()
-            or models.FoodTypes.objects.filter(name__icontains="Homemade food").first()
-            or models.FoodTypes.objects.first()
-        )
+        # Resolve FoodType: direct lookup by food_type_id first, fallback to name (raw or localized)
+        food_type = None
+        raw_food_type_id = recipe_data.get("food_type_id")
+        if raw_food_type_id is not None and not isinstance(raw_food_type_id, bool):
+            try:
+                food_type = models.FoodTypes.objects.filter(pk=int(raw_food_type_id)).first()
+            except (ValueError, TypeError):
+                food_type = None
+
+        if food_type is None:
+            food_type_name = str(recipe_data.get("food_type", "Homemade food")).strip()
+            food_type = models.FoodTypes.objects.filter(name__icontains=food_type_name).first()
+            if food_type is None and food_type_name:
+                lower_ft = food_type_name.lower()
+                for ft_obj in models.FoodTypes.objects.all():
+                    if _(ft_obj.name).lower() == lower_ft:
+                        food_type = ft_obj
+                        break
+            food_type = (
+                food_type
+                or models.FoodTypes.objects.filter(name__icontains="Homemade food").first()
+                or models.FoodTypes.objects.first()
+            )
 
         ai_notice = _("Generated by AI")
         raw_name = recipe_data.get("name", "Receta sin título").strip()
@@ -1399,7 +1949,7 @@ class RecipeImporter:
         else:
             final_name = raw_name
 
-        print(f"[BD] Guardando receta '{final_name}' (Tipo: {food_type.name})...", flush=True)
+        print(f"[BD] Guardando receta '{final_name}' (Tipo: {food_type.id}:{_(food_type.name)})...", flush=True)
 
         recipe = models.Recipes()
         recipe.name = final_name
@@ -1413,22 +1963,59 @@ class RecipeImporter:
         recipe.save()
         print(f"[BD] ✓ Receta creada con ID {recipe.id}", flush=True)
 
-        # Handle Categories: only associate existing categories, do not create new ones
-        category_names = recipe_data.get("categories", [])
+        # Handle Categories: direct lookup by category_ids first, fallback to legacy names (raw or localized)
         added_categories = []
-        if isinstance(category_names, list):
-            for cat_name in category_names:
-                if isinstance(cat_name, str) and cat_name.strip():
-                    name_clean = cat_name.strip()
+        added_cat_ids = set()
+
+        raw_category_ids = recipe_data.get("category_ids", [])
+        if isinstance(raw_category_ids, list) and raw_category_ids:
+            valid_cat_ids = []
+            for cid in raw_category_ids:
+                if not isinstance(cid, bool):
+                    try:
+                        valid_cat_ids.append(int(cid))
+                    except (ValueError, TypeError):
+                        print(f"[BD] ℹ ID de categoría inválido '{cid}' (omitido)", flush=True)
+            if valid_cat_ids:
+                cats_by_id = {
+                    c.pk: c for c in models.RecipesCategories.objects.filter(pk__in=valid_cat_ids)
+                }
+                for cid in valid_cat_ids:
+                    cat = cats_by_id.get(cid)
+                    if cat and cat.pk not in added_cat_ids:
+                        recipe.recipes_categories.add(cat)
+                        added_cat_ids.add(cat.pk)
+                        added_categories.append(f"{cat.id}:{_(cat.name)}")
+                    elif not cat:
+                        print(f"[BD] ℹ Categoría con ID '{cid}' no encontrada en la base de datos (omitida)", flush=True)
+
+        category_names = recipe_data.get("categories", [])
+        if isinstance(category_names, list) and category_names:
+            all_cats = None
+            for cat_item in category_names:
+                cat = None
+                if isinstance(cat_item, int) and not isinstance(cat_item, bool):
+                    cat = models.RecipesCategories.objects.filter(pk=cat_item).first()
+                elif isinstance(cat_item, str) and cat_item.strip():
+                    name_clean = cat_item.strip()
                     cat = (
                         models.RecipesCategories.objects.filter(name__iexact=name_clean).first()
                         or models.RecipesCategories.objects.filter(name__icontains=name_clean).first()
                     )
-                    if cat:
-                        recipe.recipes_categories.add(cat)
-                        added_categories.append(cat.name)
-                    else:
-                        print(f"[BD] ℹ Categoría '{name_clean}' no encontrada en la base de datos (omitida)", flush=True)
+                    if cat is None:
+                        if all_cats is None:
+                            all_cats = list(models.RecipesCategories.objects.all())
+                        lower_clean = name_clean.lower()
+                        for c_obj in all_cats:
+                            if _(c_obj.name).lower() == lower_clean:
+                                cat = c_obj
+                                break
+                if cat and cat.pk not in added_cat_ids:
+                    recipe.recipes_categories.add(cat)
+                    added_cat_ids.add(cat.pk)
+                    added_categories.append(f"{cat.id}:{_(cat.name)}")
+                elif not cat and isinstance(cat_item, str) and cat_item.strip():
+                    print(f"[BD] ℹ Categoría '{cat_item.strip()}' no encontrada en la base de datos (omitida)", flush=True)
 
         if added_categories:
             print(f"[BD] ✓ Categorías vinculadas: {added_categories}", flush=True)
@@ -1554,14 +2141,16 @@ class RecipeImporter:
         ingredients = recipe_data.get("ingredients", [])
         through_list = []
 
-        # Pre-fetch user products once to avoid N+1 database queries
+        # Pre-fetch user products once (with companies) to avoid N+1 database queries and enforce user isolation
         target_user = user or recipe.user
         user_products = list(
             models.Products.objects.filter(user=target_user, obsolete=False)
+            .select_related("companies")
             .exclude(name__isnull=True)
             .exclude(name__exact="")
             .exclude(name__regex=r"^\s*$")
         )
+        user_products_by_id = {p.pk: p for p in user_products}
 
         # Pre-cache MeasuresTypes
         all_measures = {m.pk: m for m in models.MeasuresTypes.objects.all()}
@@ -1583,30 +2172,44 @@ class RecipeImporter:
 
             ing_name = str(ing.get("name", "")).strip()
             product_canonical = str(ing.get("product_name", "")).strip()
-            if not ing_name and not product_canonical:
+            raw_product_id = ing.get("product_id")
+            if not ing_name and not product_canonical and raw_product_id is None:
                 continue
 
-            # Resolve product using high-confidence matching against cached products list:
-            # 1. First attempt with canonical product name if provided by LLM (e.g. 'Cebolla')
+            # Resolve product:
+            # 1. Direct O(1) lookup by product_id (strictly restricted to target user's active products)
             product = None
             confidence = 0.0
             candidate = None
-            if product_canonical and user_products:
-                product, confidence, candidate = ProductMatcher.find_best_product(product_canonical, user_products)
+            matched_by_id = False
+            has_explicit_null_product_id = "product_id" in ing and raw_product_id is None
 
-            # 2. Second attempt with full ingredient name if canonical failed or was not provided
-            if not product and ing_name and user_products:
-                p_alt, conf_alt, cand_alt = ProductMatcher.find_best_product(ing_name, user_products)
-                if p_alt:
-                    product = p_alt
-                    confidence = conf_alt
-                    candidate = cand_alt
-                elif conf_alt > confidence:
-                    confidence = conf_alt
-                    candidate = cand_alt
+            if raw_product_id is not None and not isinstance(raw_product_id, bool):
+                try:
+                    product = user_products_by_id.get(int(raw_product_id))
+                    if product is not None:
+                        confidence = 1.0
+                        matched_by_id = True
+                except (ValueError, TypeError):
+                    product = None
+
+            # 2. Fallback to heuristic ProductMatcher only when product_id was not explicitly set to null
+            if not product and not has_explicit_null_product_id and user_products:
+                if product_canonical:
+                    product, confidence, candidate = ProductMatcher.find_best_product(product_canonical, user_products)
+
+                if not product and ing_name:
+                    p_alt, conf_alt, cand_alt = ProductMatcher.find_best_product(ing_name, user_products)
+                    if p_alt:
+                        product = p_alt
+                        confidence = conf_alt
+                        candidate = cand_alt
+                    elif conf_alt > confidence:
+                        confidence = conf_alt
+                        candidate = cand_alt
 
             if not product:
-                search_term = product_canonical or ing_name
+                search_term = product_canonical or ing_name or f"product_id={raw_product_id}"
                 conf_pct = int(confidence * 100)
                 req_pct = int(ProductMatcher.get_confidence_threshold() * 100)
                 if not user_products:
@@ -1614,9 +2217,14 @@ class RecipeImporter:
                         f"  - Ingrediente ignorado: '{search_term}' (sin productos en la despensa del usuario '{user_name_display}')",
                         flush=True,
                     )
+                elif has_explicit_null_product_id:
+                    print(
+                        f"  - Ingrediente ignorado: '{search_term}' (product_id=null: sin coincidencia directa en despensa del usuario '{user_name_display}')",
+                        flush=True,
+                    )
                 elif candidate:
                     print(
-                        f"  - Ingrediente ignorado: '{search_term}' (mejor candidato: '{candidate.name}' con coincidencia={conf_pct}%, umbral requerido={req_pct}%)",
+                        f"  - Ingrediente ignorado: '{search_term}' (mejor candidato: '{candidate.fullname()}' con coincidencia={conf_pct}%, umbral requerido={req_pct}%)",
                         flush=True,
                     )
                 else:
@@ -1626,26 +2234,34 @@ class RecipeImporter:
                     )
                 continue
 
-            # Resolve unit & measure type
-            unit_str = str(ing.get("unit", "g")).lower().strip()
-            measure_id = self.MEASURE_MAP.get(unit_str, 1)
+            # Resolve measure type: direct lookup by measure_type_id first, then fallback to unit string map
+            measure_type = None
+            raw_measure_id = ing.get("measure_type_id")
+            if raw_measure_id is not None and not isinstance(raw_measure_id, bool):
+                try:
+                    measure_type = all_measures.get(int(raw_measure_id))
+                except (ValueError, TypeError):
+                    measure_type = None
+
+            unit_str = str(ing.get("unit", "")).lower().strip()
+            if measure_type is None:
+                measure_id = self.MEASURE_MAP.get(unit_str or "g", 1)
+                measure_type = all_measures.get(measure_id) or default_measure
 
             # Resolve amount
             raw_amount = ing.get("amount", 100)
             try:
                 amount_num = float(raw_amount)
-                # Handle kg or liter conversions
-                if unit_str in ["kg", "kilo", "kilos", "l", "litro", "litros"]:
+                # Handle kg/l/cl conversions only when measure_type_id was not explicitly supplied
+                if raw_measure_id is None and unit_str in ["kg", "kilo", "kilos", "l", "litro", "litros"]:
                     amount_num *= 1000
-                elif unit_str in ["cl"]:
+                elif raw_measure_id is None and unit_str in ["cl"]:
                     amount_num *= 10
                 amount_dec = Decimal(str(round(amount_num, 3)))
             except (ValueError, TypeError):
                 amount_dec = Decimal("100.000")
 
             comment = str(ing.get("comment", "")).strip()[:100]
-
-            measure_type = all_measures.get(measure_id) or default_measure
 
             pi = models.ElaborationsProductsInThrough()
             pi.elaborations = elaboration
@@ -1657,27 +2273,39 @@ class RecipeImporter:
             pi.automatic_percentage = 100
             pi.save()
             through_list.append(pi)
-            if effective_show_reasoning:
+            if matched_by_id:
                 print(
-                    f"  + Ingrediente vinculado: '{product.name}' ({amount_dec} {measure_type.name}) "
+                    f"  + Ingrediente vinculado por ID ({product.id}): '{product.fullname()}' "
+                    f"({amount_dec} {measure_type.localname()})",
+                    flush=True,
+                )
+            elif effective_show_reasoning:
+                print(
+                    f"  + Ingrediente vinculado: '{product.fullname()}' ({amount_dec} {measure_type.localname()}) "
                     f"[coincidencia: {int(confidence * 100)}%]",
                     flush=True,
                 )
             else:
-                print(f"  + Ingrediente vinculado: '{product.name}' ({amount_dec} {measure_type.name})", flush=True)
+                print(f"  + Ingrediente vinculado: '{product.fullname()}' ({amount_dec} {measure_type.localname()})", flush=True)
 
         # ElaborationsTexts
         steps_text = recipe_data.get("steps", "")
         if not steps_text:
             steps_text = recipe_data.get("comment", "Preparación según la receta.")
 
-        # Enrich text with ingredient mention spans if ingredient names appear
+        # Enrich text with ingredient mention spans matching localized or raw product names
         for pi in through_list:
-            p_name = pi.products.name
             span = models.ElaborationsTexts.span_ingredient(pi.id, pi.fullname())
-            # Replace case-insensitively product name with mention span
-            pattern = re.compile(re.escape(p_name), re.IGNORECASE)
-            steps_text = pattern.sub(span, steps_text, count=1)
+            candidate_names = []
+            for cname in (pi.products.fullname(), _(pi.products.name), pi.products.name):
+                if cname and cname.strip() and cname not in candidate_names:
+                    candidate_names.append(cname)
+            candidate_names.sort(key=len, reverse=True)
+            for p_name in candidate_names:
+                pattern = re.compile(re.escape(p_name), re.IGNORECASE)
+                if pattern.search(steps_text):
+                    steps_text = pattern.sub(span, steps_text, count=1)
+                    break
 
         # Append i18n AI notice at the end of the recipe elaboration text
         ai_notice = _("Generated by AI")
@@ -1828,6 +2456,12 @@ class Command(BaseCommand):
             default=False,
         )
         parser.add_argument(
+            "--no-think",
+            action="store_true",
+            help="If set, disables Ollama thinking/reasoning mode (think=false) for faster direct JSON generation.",
+            default=False,
+        )
+        parser.add_argument(
             "--timeout",
             type=int,
             help=(
@@ -1846,6 +2480,7 @@ class Command(BaseCommand):
         if timeout is not None and timeout <= 0:
             raise CommandError("Option --timeout must be a positive integer (seconds).")
         show_reasoning = bool(options.get("show_reasoning", False))
+        think = False if options.get("no_think", False) else None
 
         current_language = translation.get_language()
         translation.activate(locale)
@@ -1855,6 +2490,7 @@ class Command(BaseCommand):
                 locale=locale,
                 timeout=timeout,
                 show_reasoning=show_reasoning,
+                think=think,
             )
 
             # Resolve User
@@ -1908,6 +2544,24 @@ class Command(BaseCommand):
                 )
                 pi_count = models.ElaborationsProductsInThrough.objects.filter(elaborations=elaboration).count()
                 self.stdout.write(f"  - Ingredients added: {pi_count}")
+
+            # Print summary of LLM phase timings at the end of execution
+            phase1_s = importer.phase_timings.get("phase1_audio_seconds")
+            phase2_s = importer.phase_timings.get("phase2_catalog_json_seconds")
+            phase3_s = importer.phase_timings.get("phase3_product_selection_seconds")
+            total_llm_s = importer.phase_timings.get("total_llm_seconds", 0.0)
+            self.stdout.write(self.style.NOTICE("LLM Phase Timings:"))
+            if phase1_s is not None:
+                self.stdout.write(f"  - Phase 1 (Audio extraction): {phase1_s:.2f}s")
+            else:
+                self.stdout.write("  - Phase 1 (Audio extraction): N/A (no audio)")
+            if phase2_s is not None:
+                self.stdout.write(f"  - Phase 2 (Recipe & typologies JSON): {phase2_s:.2f}s")
+            if phase3_s is not None:
+                self.stdout.write(f"  - Phase 3 (Contextual product selection): {phase3_s:.2f}s")
+            else:
+                self.stdout.write("  - Phase 3 (Contextual product selection): N/A (no matching candidates)")
+            self.stdout.write(f"  - Total LLM time: {total_llm_s:.2f}s")
         finally:
             if current_language:
                 translation.activate(current_language)
