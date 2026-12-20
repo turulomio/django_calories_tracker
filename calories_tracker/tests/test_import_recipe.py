@@ -6,9 +6,11 @@ import contextlib
 from decimal import Decimal
 import io
 import json
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.utils import timezone
 
 from calories_tracker import models
@@ -520,6 +522,213 @@ def test_product_matcher_heuristics(self):
     self.assertEqual(found_prod, mock_prod)
     self.assertEqual(cand, mock_prod)
     self.assertGreaterEqual(conf, 0.75)
+
+
+def test_ollama_client_timeout_configuration(self):
+    """
+    Test OllamaClient default timeout, custom timeout overrides, validation, and timeout error messages.
+    """
+    # Default timeout should be increased to 600s
+    default_client = OllamaClient()
+    self.assertEqual(default_client.timeout, 600)
+    self.assertFalse(default_client.show_reasoning)
+
+    # Invalid timeout values must raise ValueError
+    with self.assertRaises(ValueError):
+        OllamaClient(timeout=0)
+    with self.assertRaises(ValueError):
+        OllamaClient(timeout=-10)
+
+    # Custom timeout passed to urlopen
+    custom_client = OllamaClient(timeout=900)
+    self.assertEqual(custom_client.timeout, 900)
+
+    mock_response = MagicMock()
+    mock_response.read.return_value = json.dumps({"response": '{"name": "Gazpacho", "diners": 4}'}).encode("utf-8")
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        result = custom_client.generate("Extract recipe")
+        self.assertEqual(result["name"], "Gazpacho")
+        self.assertEqual(mock_urlopen.call_args[1]["timeout"], 900)
+
+        # Per-call timeout override
+        custom_client.generate("Extract recipe", timeout=1200)
+        self.assertEqual(mock_urlopen.call_args[1]["timeout"], 1200)
+
+    # TimeoutError raises descriptive RuntimeError referencing --timeout
+    with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        with self.assertRaises(RuntimeError) as ctx:
+            custom_client.generate("Extract recipe", timeout=450)
+        self.assertIn("450s", str(ctx.exception))
+        self.assertIn("--timeout", str(ctx.exception))
+
+
+def test_ollama_client_show_reasoning_streaming(self):
+    """
+    Test OllamaClient streaming mode when show_reasoning=True prints sent prompts, thinking, and response live to console.
+    """
+    stream_lines = [
+        json.dumps({"thinking": "Analizando ingredientes... ", "response": "", "done": False}).encode("utf-8") + b"\n",
+        json.dumps({"thinking": "Calculando raciones.", "response": "", "done": False}).encode("utf-8") + b"\n",
+        json.dumps({"thinking": "", "response": '{"name": "Lentejas", ', "done": False}).encode("utf-8") + b"\n",
+        json.dumps({"thinking": "", "response": '"diners": 4}', "done": False}).encode("utf-8") + b"\n",
+        json.dumps({"thinking": "", "response": "", "done": True, "total_duration": 2500000000, "eval_count": 42}).encode("utf-8") + b"\n",
+    ]
+
+    mock_response = MagicMock()
+    mock_response.__iter__.return_value = iter(stream_lines)
+
+    client = OllamaClient(timeout=720, show_reasoning=True)
+    captured_stdout = io.StringIO()
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        with contextlib.redirect_stdout(captured_stdout):
+            result = client.generate(
+                "Extract recipe prompt text",
+                system_prompt="You are a culinary assistant.",
+            )
+
+        # Verify request payload enabled streaming and thinking, and used configured timeout
+        sent_req = mock_urlopen.call_args[0][0]
+        sent_payload = json.loads(sent_req.data.decode("utf-8"))
+        self.assertTrue(sent_payload["stream"])
+        self.assertTrue(sent_payload["think"])
+        self.assertEqual(mock_urlopen.call_args[1]["timeout"], 720)
+
+    output = captured_stdout.getvalue()
+    self.assertIn("[Ollama: System Prompt]", output)
+    self.assertIn("You are a culinary assistant.", output)
+    self.assertIn("[Ollama: Prompt]", output)
+    self.assertIn("Extract recipe prompt text", output)
+    self.assertIn("[Ollama: Razonamiento]", output)
+    self.assertIn("Analizando ingredientes... Calculando raciones.", output)
+    self.assertIn("[Ollama: Respuesta]", output)
+    self.assertIn('{"name": "Lentejas", "diners": 4}', output)
+    self.assertIn("[Ollama: Fin]", output)
+    self.assertIn("2.50s", output)
+    self.assertEqual(result["name"], "Lentejas")
+    self.assertEqual(result["diners"], 4)
+
+
+def test_ollama_client_show_reasoning_think_fallback(self):
+    """
+    Test that OllamaClient gracefully retries without 'think' if the model rejects it with HTTP 400.
+    """
+    http_err = urllib.error.HTTPError(
+        url="http://localhost:11434/api/generate",
+        code=400,
+        msg="Bad Request",
+        hdrs=None,
+        fp=io.BytesIO(b'{"error":"model does not support thinking"}'),
+    )
+    stream_lines = [
+        json.dumps({"response": '{"name": "Pasta al Pesto", "diners": 2}', "done": True}).encode("utf-8") + b"\n",
+    ]
+    mock_response = MagicMock()
+    mock_response.__iter__.return_value = iter(stream_lines)
+
+    ctx_manager = MagicMock()
+    ctx_manager.__enter__.return_value = mock_response
+
+    client = OllamaClient(show_reasoning=True)
+    captured_stdout = io.StringIO()
+
+    with patch("urllib.request.urlopen", side_effect=[http_err, ctx_manager]) as mock_urlopen:
+        with contextlib.redirect_stdout(captured_stdout):
+            result = client.generate("Extract recipe")
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        first_payload = json.loads(mock_urlopen.call_args_list[0][0][0].data.decode("utf-8"))
+        second_payload = json.loads(mock_urlopen.call_args_list[1][0][0].data.decode("utf-8"))
+        self.assertTrue(first_payload.get("think"))
+        self.assertNotIn("think", second_payload)
+        self.assertTrue(second_payload.get("stream"))
+
+    self.assertEqual(result["name"], "Pasta al Pesto")
+    self.assertIn("no soporta el parámetro 'think'", captured_stdout.getvalue())
+
+
+def test_ollama_client_parse_json_strips_think_tags(self):
+    """
+    Test that inline <think>...</think> blocks containing braces do not corrupt JSON extraction.
+    """
+    raw = (
+        '<think>Considerando formato {"draft": true} antes de responder.</think>\n'
+        '{"name": "Crema de Calabaza", "diners": 3}'
+    )
+    parsed = OllamaClient._parse_json_response(raw)
+    self.assertEqual(parsed["name"], "Crema de Calabaza")
+    self.assertEqual(parsed["diners"], 3)
+
+
+def test_management_command_import_recipe_timeout_and_show_reasoning(self):
+    """
+    Test import_recipe management command accepts --timeout and --show-reasoning options and validates --timeout.
+    """
+    # Invalid timeout should raise CommandError
+    with self.assertRaises(CommandError):
+        call_command(
+            "import_recipe",
+            url="https://example.com/test",
+            username="authorized_1",
+            timeout=0,
+        )
+
+    stream_lines = [
+        json.dumps({"thinking": "Pensando receta de arroz...", "response": "", "done": False}).encode("utf-8") + b"\n",
+        json.dumps(
+            {
+                "response": json.dumps(
+                    {
+                        "name": "Arroz Caldoso CLI Test",
+                        "comment": "Receta de prueba CLI",
+                        "food_type": "Homemade food",
+                        "categories": [],
+                        "diners": 4,
+                        "ingredients": [],
+                        "steps": "1. Cocer el arroz.",
+                    }
+                ),
+                "done": True,
+            }
+        ).encode("utf-8")
+        + b"\n",
+    ]
+    mock_response = MagicMock()
+    mock_response.__iter__.return_value = iter(stream_lines)
+
+    captured_stdout = io.StringIO()
+    cmd_out = io.StringIO()
+
+    with patch.object(RecipeTextExtractor, "extract_from_url", return_value=("Receta de arroz", "Arroz")):
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = mock_response
+            with contextlib.redirect_stdout(captured_stdout):
+                call_command(
+                    "import_recipe",
+                    url="https://example.com/arroz",
+                    username="authorized_1",
+                    show_reasoning=True,
+                    timeout=900,
+                    stdout=cmd_out,
+                )
+
+            self.assertEqual(mock_urlopen.call_args[1]["timeout"], 900)
+            sent_payload = json.loads(mock_urlopen.call_args[0][0].data.decode("utf-8"))
+            self.assertTrue(sent_payload["stream"])
+            self.assertTrue(sent_payload["think"])
+
+    self.assertIn("[Ollama: System Prompt]", captured_stdout.getvalue())
+    self.assertIn("[Ollama: Prompt]", captured_stdout.getvalue())
+    self.assertIn("Receta de arroz", captured_stdout.getvalue())
+    self.assertIn("Pensando receta de arroz...", captured_stdout.getvalue())
+    self.assertIn("timeout: 900s", cmd_out.getvalue())
+    self.assertIn("show_reasoning: True", cmd_out.getvalue())
+    recipe = models.Recipes.objects.filter(name__icontains="Arroz Caldoso CLI Test").first()
+    self.assertIsNotNone(recipe)
+
 
 
 

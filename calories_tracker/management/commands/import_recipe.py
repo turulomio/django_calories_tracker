@@ -25,8 +25,14 @@ KEY FUNCTIONALITIES & ARCHITECTURE:
 
 2. Local LLM (Ollama) Integration & Resilient Parsing:
    - Integrates with local Ollama instances (`OllamaClient`, default model `gemma4:e2b`).
+   - Supports configurable timeouts (`settings.OLLAMA_TIMEOUT`, default 600s, overridable via `--timeout`).
+   - Optional real-time reasoning console streaming (`--show-reasoning`), printing the
+     prompts sent to the model (system & user prompt), full LLM `thinking` (chain-of-thought),
+     and raw `response` output as it is generated, with automatic fallback for models that
+     do not support Ollama's `think` parameter.
    - Supports multimodal audio and text prompts for precise culinary extraction.
    - Resilient Multi-Layer JSON Parser:
+     * Strips inline `<think>...</think>` blocks before extracting JSON payloads.
      * Supports `strict=False` parsing for unescaped control chars and newlines in strings.
      * Automatically cleans trailing commas in arrays and objects (`[...,]`, `{...,}`).
      * Auto-repairs unescaped backslashes and quotes.
@@ -71,6 +77,8 @@ KEY FUNCTIONALITIES & ARCHITECTURE:
    - `--locale <CODE>`: Locale/language code (default: 'es').
    - `--username <NAME>`: Username of the user who will own the recipe.
    - `--no-elaboration`: Imports Recipe, Links, Categories, and Files without creating Elaborations.
+   - `--show-reasoning`: Prints the prompts sent to the LLM and streams its full reasoning/thinking and raw output in the console.
+   - `--timeout <SECONDS>`: Timeout in seconds for Ollama LLM requests (defaults to `settings.OLLAMA_TIMEOUT` or 600).
 """
 
 from decimal import Decimal
@@ -108,51 +116,53 @@ class OllamaClient:
     Client for interacting with local Ollama API.
     """
 
-    def __init__(self, base_url: str = None, model: str = None):
-        """
-        Initialize the Ollama client with base URL and model name.
+    DEFAULT_TIMEOUT = 600
 
-        :param base_url: Ollama server URL (defaults to settings.OLLAMA_BASE_URL)
-        :param model: Model identifier (defaults to settings.OLLAMA_MODEL)
+    def __init__(
+        self,
+        base_url: str = None,
+        model: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = False,
+    ):
+        """
+        Initialize the Ollama client with base URL, model name, timeout, and reasoning display mode.
+
+        :param base_url: Ollama server URL (defaults to settings.OLLAMA_BASE_URL).
+        :param model: Model identifier (defaults to settings.OLLAMA_MODEL).
+        :param timeout: Request timeout in seconds (defaults to settings.OLLAMA_TIMEOUT or DEFAULT_TIMEOUT).
+        :param show_reasoning: If True, prints the prompts sent to the model and streams its reasoning/thinking and raw output to console.
+        :raises ValueError: If the resolved timeout is not a positive number.
         """
         self.base_url = (base_url or getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
         self.model = model or getattr(settings, "OLLAMA_MODEL", "gemma4:e2b")
+        default_timeout = getattr(settings, "OLLAMA_TIMEOUT", self.DEFAULT_TIMEOUT)
+        resolved_timeout = default_timeout if timeout is None else timeout
+        if resolved_timeout <= 0:
+            raise ValueError("Ollama timeout must be a positive number of seconds.")
+        self.timeout = resolved_timeout
+        self.show_reasoning = bool(show_reasoning)
 
-    def generate(
+    def _execute_request(
         self,
-        prompt: str,
-        system_prompt: str = None,
-        format_json: bool = True,
-        audio_base64: str = None,
-    ) -> dict | str:
+        endpoint: str,
+        payload: dict,
+        timeout: int | float,
+        show_reasoning: bool,
+    ) -> str:
         """
-        Send a generation request to the Ollama server.
+        Execute an HTTP POST request against Ollama's `/api/generate` endpoint.
 
-        :param prompt: User prompt to send to the model.
-        :param system_prompt: Optional system prompt to guide LLM behavior.
-        :param format_json: If True, request JSON response format from Ollama.
-        :param audio_base64: Optional base64 encoded audio track to send to Ollama.
-        :return: Parsed JSON dict if format_json is True, otherwise response string.
-        :raises RuntimeError: On network error or Ollama execution failure.
+        When `show_reasoning` is True, reads NDJSON chunks in streaming mode and prints
+        both the model's `thinking` trace and raw `response` tokens to stdout in real time.
+
+        :param endpoint: Full Ollama `/api/generate` URL.
+        :param payload: Request JSON dictionary.
+        :param timeout: Socket timeout in seconds.
+        :param show_reasoning: Whether to consume response in streaming mode and print reasoning to console.
+        :return: Accumulated raw `response` text returned by Ollama.
+        :raises RuntimeError: If Ollama returns an explicit error payload in the stream.
         """
-        endpoint = f"{self.base_url}/api/generate"
-        payload = {
-            "model": self.model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": 0.1,
-                "num_predict": 4096,
-            },
-        }
-        if system_prompt:
-            payload["system"] = system_prompt
-        if format_json:
-            payload["format"] = "json"
-        if audio_base64:
-            payload["audio"] = [audio_base64]
-            payload["images"] = [audio_base64]
-
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             endpoint,
@@ -161,12 +171,185 @@ class OllamaClient:
             method="POST",
         )
 
-        try:
-            with urllib.request.urlopen(req, timeout=180) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            if not show_reasoning:
                 res_body = response.read().decode("utf-8")
                 res_json = json.loads(res_body)
-                raw_response = res_json.get("response", "")
+                if res_json.get("error"):
+                    raise RuntimeError(f"Ollama returned an error: {res_json['error']}")
+                return res_json.get("response", "")
+
+            # Streaming mode: read newline-delimited JSON chunks and print reasoning/response live
+            response_chunks = []
+            in_thinking = False
+            in_response = False
+            printed_end_banner = False
+
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise RuntimeError(f"Ollama returned an error: {chunk['error']}")
+
+                thinking_part = chunk.get("thinking") or ""
+                response_part = chunk.get("response") or ""
+
+                if thinking_part:
+                    if not in_thinking:
+                        prefix = "\n\n" if in_response else "\n"
+                        print(f"{prefix}--- [Ollama: Razonamiento] ---\n", end="", flush=True)
+                        in_thinking = True
+                        in_response = False
+                    print(thinking_part, end="", flush=True)
+
+                if response_part:
+                    if not in_response:
+                        prefix = "\n\n" if in_thinking else "\n"
+                        print(f"{prefix}--- [Ollama: Respuesta] ---\n", end="", flush=True)
+                        in_response = True
+                        in_thinking = False
+                    print(response_part, end="", flush=True)
+                    response_chunks.append(response_part)
+
+                if chunk.get("done"):
+                    if in_thinking or in_response:
+                        print("\n--- [Ollama: Fin] ---", flush=True)
+                        printed_end_banner = True
+                    total_duration = chunk.get("total_duration")
+                    if isinstance(total_duration, (int, float)) and total_duration > 0:
+                        duration_s = total_duration / 1e9
+                        eval_count = chunk.get("eval_count")
+                        stats_suffix = f", tokens generados: {eval_count}" if eval_count is not None else ""
+                        print(f"[Ollama] Tiempo total: {duration_s:.2f}s{stats_suffix}", flush=True)
+                    break
+
+            if (in_thinking or in_response) and not printed_end_banner:
+                print("\n--- [Ollama: Fin] ---", flush=True)
+
+            return "".join(response_chunks)
+
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str = None,
+        format_json: bool = True,
+        audio_base64: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = None,
+    ) -> dict | str:
+        """
+        Send a generation request to the Ollama server.
+
+        :param prompt: User prompt to send to the model.
+        :param system_prompt: Optional system prompt to guide LLM behavior.
+        :param format_json: If True, request JSON response format from Ollama.
+        :param audio_base64: Optional base64 encoded audio track to send to Ollama.
+        :param timeout: Optional per-call timeout override in seconds.
+        :param show_reasoning: Optional per-call override to print sent prompts and stream reasoning/raw output to console.
+        :return: Parsed JSON dict if format_json is True, otherwise response string.
+        :raises ValueError: If `timeout` override is not a positive number.
+        :raises RuntimeError: On timeout, network error, or Ollama execution failure.
+        """
+        effective_timeout = self.timeout if timeout is None else timeout
+        if effective_timeout <= 0:
+            raise ValueError("Ollama timeout must be a positive number of seconds.")
+        effective_show_reasoning = self.show_reasoning if show_reasoning is None else bool(show_reasoning)
+
+        endpoint = f"{self.base_url}/api/generate"
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            "stream": effective_show_reasoning,
+            "options": {
+                "temperature": 0.1,
+                "num_predict": 4096,
+            },
+        }
+        if effective_show_reasoning:
+            # Explicitly request reasoning traces for thinking-capable models; falls back cleanly on HTTP 400
+            payload["think"] = True
+        if system_prompt:
+            payload["system"] = system_prompt
+        if format_json:
+            payload["format"] = "json"
+        if audio_base64:
+            payload["audio"] = [audio_base64]
+            payload["images"] = [audio_base64]
+
+        if effective_show_reasoning:
+            # Print prompts once before executing the request so retries do not duplicate console output
+            if system_prompt:
+                print("\n--- [Ollama: System Prompt] ---", flush=True)
+                print(system_prompt, flush=True)
+            print("\n--- [Ollama: Prompt] ---", flush=True)
+            print(prompt, flush=True)
+            if audio_base64:
+                print(f"[Ollama: Audio adjunto: {len(audio_base64)} caracteres en Base64]", flush=True)
+
+        try:
+            raw_response = self._execute_request(
+                endpoint=endpoint,
+                payload=payload,
+                timeout=effective_timeout,
+                show_reasoning=effective_show_reasoning,
+            )
+        except urllib.error.HTTPError as e:
+            error_body = ""
+            try:
+                error_body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+
+            # Non-thinking Ollama models reject `"think": True` with HTTP 400; retry with standard streaming
+            if effective_show_reasoning and payload.get("think") and e.code == 400 and "think" in error_body.lower():
+                print(
+                    f"[Ollama] ℹ El modelo '{self.model}' no soporta el parámetro 'think'; "
+                    f"reintentando en modo streaming estándar...",
+                    flush=True,
+                )
+                payload.pop("think", None)
+                try:
+                    raw_response = self._execute_request(
+                        endpoint=endpoint,
+                        payload=payload,
+                        timeout=effective_timeout,
+                        show_reasoning=effective_show_reasoning,
+                    )
+                except TimeoutError as retry_timeout_err:
+                    raise RuntimeError(
+                        f"Timed out after {effective_timeout}s waiting for Ollama at {endpoint} "
+                        f"(model '{self.model}'). Try increasing --timeout."
+                    ) from retry_timeout_err
+                except urllib.error.URLError as retry_url_err:
+                    if isinstance(getattr(retry_url_err, "reason", None), TimeoutError):
+                        raise RuntimeError(
+                            f"Timed out after {effective_timeout}s waiting for Ollama at {endpoint} "
+                            f"(model '{self.model}'). Try increasing --timeout."
+                        ) from retry_url_err
+                    raise RuntimeError(
+                        f"Error connecting to Ollama at {endpoint}. Ensure Ollama is running and model '{self.model}' is available. Error: {retry_url_err}"
+                    ) from retry_url_err
+                except Exception as retry_err:
+                    raise RuntimeError(f"Unexpected error communicating with Ollama: {retry_err}") from retry_err
+            else:
+                detail = f" ({error_body.strip()})" if error_body.strip() else ""
+                raise RuntimeError(
+                    f"Error connecting to Ollama at {endpoint}. Ensure Ollama is running and model '{self.model}' is available. Error: {e}{detail}"
+                ) from e
+        except TimeoutError as e:
+            raise RuntimeError(
+                f"Timed out after {effective_timeout}s waiting for Ollama at {endpoint} "
+                f"(model '{self.model}'). Try increasing --timeout."
+            ) from e
         except urllib.error.URLError as e:
+            if isinstance(getattr(e, "reason", None), TimeoutError):
+                raise RuntimeError(
+                    f"Timed out after {effective_timeout}s waiting for Ollama at {endpoint} "
+                    f"(model '{self.model}'). Try increasing --timeout."
+                ) from e
             raise RuntimeError(
                 f"Error connecting to Ollama at {endpoint}. Ensure Ollama is running and model '{self.model}' is available. Error: {e}"
             ) from e
@@ -190,6 +373,9 @@ class OllamaClient:
             raise ValueError("Empty response received from LLM.")
 
         cleaned = raw_text.strip()
+
+        # 0. Remove inline <think>...</think> reasoning blocks if embedded in response
+        cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
 
         # 1. Remove markdown fences if present
         match_codeblock = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
@@ -1041,15 +1227,32 @@ class RecipeImporter:
         "tazas": 5,
     }
 
-    def __init__(self, ollama_client: OllamaClient = None, locale: str = "es"):
+    def __init__(
+        self,
+        ollama_client: OllamaClient = None,
+        locale: str = "es",
+        timeout: int | float = None,
+        show_reasoning: bool = False,
+    ):
         """
         Initialize the recipe importer.
 
         :param ollama_client: Optional custom OllamaClient instance.
         :param locale: Default locale/language code for imports and translations (default: "es").
+        :param timeout: Optional Ollama request timeout in seconds (defaults to settings.OLLAMA_TIMEOUT or 600).
+        :param show_reasoning: If True, streams full LLM reasoning and raw output to the console.
+        :raises ValueError: If `timeout` is provided and not a positive number.
         """
-        self.client = ollama_client or OllamaClient()
+        self.client = ollama_client or OllamaClient(timeout=timeout, show_reasoning=show_reasoning)
+        if ollama_client is not None:
+            if timeout is not None:
+                if timeout <= 0:
+                    raise ValueError("Ollama timeout must be a positive number of seconds.")
+                self.client.timeout = timeout
+            if show_reasoning:
+                self.client.show_reasoning = True
         self.locale = locale or "es"
+        self.show_reasoning = self.client.show_reasoning
 
     def parse_recipe_with_llm(
         self,
@@ -1057,6 +1260,8 @@ class RecipeImporter:
         audio_base64: str = None,
         user: User = None,
         locale: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = None,
     ) -> dict:
         """
         Send recipe text and optional audio to Ollama and obtain structured JSON.
@@ -1065,6 +1270,8 @@ class RecipeImporter:
         :param audio_base64: Optional base64 encoded audio track.
         :param user: Optional target user to provide user-specific products hint to LLM.
         :param locale: Optional locale override (defaults to self.locale).
+        :param timeout: Optional Ollama timeout override in seconds.
+        :param show_reasoning: Optional override to stream LLM reasoning and raw output to console.
         :return: Parsed dictionary with recipe attributes.
         """
         # Truncate content text if excessively large to stay within context
@@ -1080,7 +1287,14 @@ class RecipeImporter:
         }
         lang_name = lang_map.get(loc, "Spanish" if loc.startswith("es") else "English")
 
-        print(f"[Ollama] Enviando contenido al LLM (modelo: '{self.client.model}', idioma: {lang_name})...", flush=True)
+        effective_timeout = self.client.timeout if timeout is None else timeout
+        effective_show_reasoning = self.client.show_reasoning if show_reasoning is None else bool(show_reasoning)
+        reasoning_info = ", razonamiento: sí" if effective_show_reasoning else ""
+        print(
+            f"[Ollama] Enviando contenido al LLM (modelo: '{self.client.model}', idioma: {lang_name}, "
+            f"timeout: {effective_timeout}s{reasoning_info})...",
+            flush=True,
+        )
         if audio_base64:
             print("[Ollama] Adjuntando pista de audio codificada en Base64...", flush=True)
 
@@ -1132,12 +1346,18 @@ class RecipeImporter:
             f"Recipe source text:\n{truncated_text}\n"
         )
 
-        result_json = self.client.generate(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            format_json=True,
-            audio_base64=audio_base64,
-        )
+        generate_kwargs = {
+            "prompt": prompt,
+            "system_prompt": system_prompt,
+            "format_json": True,
+            "audio_base64": audio_base64,
+        }
+        if timeout is not None:
+            generate_kwargs["timeout"] = timeout
+        if show_reasoning is not None:
+            generate_kwargs["show_reasoning"] = show_reasoning
+
+        result_json = self.client.generate(**generate_kwargs)
         if isinstance(result_json, dict):
             print(f"[Ollama] ✓ Respuesta estructurada recibida: '{result_json.get('name')}' ({len(result_json.get('ingredients', []))} ingredientes)", flush=True)
         return result_json
@@ -1298,6 +1518,7 @@ class RecipeImporter:
         recipe_data: dict,
         user: User,
         locale: str = None,
+        show_reasoning: bool = None,
     ) -> models.Elaborations:
         """
         Create an automatic Elaboration for the recipe with ingredients and text steps.
@@ -1306,9 +1527,11 @@ class RecipeImporter:
         :param recipe_data: Structured recipe data containing ingredients and steps.
         :param user: User performing the action.
         :param locale: Optional locale override for i18n notices.
+        :param show_reasoning: Optional override to display match confidence details in console output.
         :return: Created Elaborations model instance.
         """
         loc = locale or self.locale or "es"
+        effective_show_reasoning = self.show_reasoning if show_reasoning is None else bool(show_reasoning)
         translation.activate(loc)
 
         diners = recipe_data.get("diners", 4)
@@ -1434,7 +1657,14 @@ class RecipeImporter:
             pi.automatic_percentage = 100
             pi.save()
             through_list.append(pi)
-            print(f"  + Ingrediente vinculado: '{product.name}' ({amount_dec} {measure_type.name})", flush=True)
+            if effective_show_reasoning:
+                print(
+                    f"  + Ingrediente vinculado: '{product.name}' ({amount_dec} {measure_type.name}) "
+                    f"[coincidencia: {int(confidence * 100)}%]",
+                    flush=True,
+                )
+            else:
+                print(f"  + Ingrediente vinculado: '{product.name}' ({amount_dec} {measure_type.name})", flush=True)
 
         # ElaborationsTexts
         steps_text = recipe_data.get("steps", "")
@@ -1472,6 +1702,8 @@ class RecipeImporter:
         user: User = None,
         create_elaboration: bool = True,
         locale: str = None,
+        timeout: int | float = None,
+        show_reasoning: bool = None,
     ) -> tuple[models.Recipes, models.Elaborations | None]:
         """
         Full workflow: extracts text from source, queries Ollama LLM,
@@ -1482,6 +1714,8 @@ class RecipeImporter:
         :param user: Owner user for created entities.
         :param create_elaboration: If True, creates automatic Elaboration with ingredients & steps.
         :param locale: Optional locale override (defaults to self.locale).
+        :param timeout: Optional Ollama request timeout override in seconds.
+        :param show_reasoning: Optional override to stream LLM reasoning and raw output to console.
         :return: Tuple of (created_recipe, created_elaboration).
         :raises ValueError: If neither url nor file_path is provided, or no user available.
         """
@@ -1511,7 +1745,14 @@ class RecipeImporter:
             source_file_info = (file_path, raw_bytes, mime_type)
 
         # Parse with LLM (passing text and audio when available, and user for product suggestions)
-        recipe_data = self.parse_recipe_with_llm(extracted_text, audio_base64=audio_base64, user=user, locale=loc)
+        recipe_data = self.parse_recipe_with_llm(
+            extracted_text,
+            audio_base64=audio_base64,
+            user=user,
+            locale=loc,
+            timeout=timeout,
+            show_reasoning=show_reasoning,
+        )
 
         # Save Recipe, Categories, Links
         recipe = self.save_recipe(
@@ -1525,7 +1766,13 @@ class RecipeImporter:
         # Create Elaboration
         elaboration = None
         if create_elaboration:
-            elaboration = self.create_automatic_elaboration(recipe, recipe_data, user, locale=loc)
+            elaboration = self.create_automatic_elaboration(
+                recipe,
+                recipe_data,
+                user,
+                locale=loc,
+                show_reasoning=show_reasoning,
+            )
 
         return recipe, elaboration
 
@@ -1574,17 +1821,41 @@ class Command(BaseCommand):
             help="If set, only creates the Recipe and RecipesLinks without creating an automatic Elaboration.",
             default=False,
         )
+        parser.add_argument(
+            "--show-reasoning",
+            action="store_true",
+            help="If set, prints the prompts sent to the LLM and streams its full reasoning/thinking and raw output in the console.",
+            default=False,
+        )
+        parser.add_argument(
+            "--timeout",
+            type=int,
+            help=(
+                "Timeout in seconds for Ollama LLM requests "
+                f"(defaults to settings.OLLAMA_TIMEOUT or {OllamaClient.DEFAULT_TIMEOUT})."
+            ),
+            default=None,
+        )
 
     def handle(self, *args, **options):
         """
         Execute command logic.
         """
         locale = options.get("locale", "es") or "es"
+        timeout = options.get("timeout")
+        if timeout is not None and timeout <= 0:
+            raise CommandError("Option --timeout must be a positive integer (seconds).")
+        show_reasoning = bool(options.get("show_reasoning", False))
+
         current_language = translation.get_language()
         translation.activate(locale)
 
         try:
-            importer = RecipeImporter(locale=locale)
+            importer = RecipeImporter(
+                locale=locale,
+                timeout=timeout,
+                show_reasoning=show_reasoning,
+            )
 
             # Resolve User
             user = None
@@ -1606,7 +1877,12 @@ class Command(BaseCommand):
                 raise CommandError("You must provide either --url or --file.")
 
             source_desc = f"URL '{url}'" if url else f"file '{file_path}'"
-            self.stdout.write(self.style.NOTICE(f"Importing recipe from {source_desc} using Ollama LLM (locale: {locale})..."))
+            self.stdout.write(
+                self.style.NOTICE(
+                    f"Importing recipe from {source_desc} using Ollama LLM "
+                    f"(locale: {locale}, timeout: {importer.client.timeout}s, show_reasoning: {show_reasoning})..."
+                )
+            )
 
             try:
                 recipe, elaboration = importer.import_recipe(
