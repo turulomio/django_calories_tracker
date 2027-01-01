@@ -598,9 +598,15 @@ class ElaborationsProductsInThroughSerializer(serializers.HyperlinkedModelSerial
         model = models.ElaborationsProductsInThrough
         fields = ('url', 'id','products', 'measures_types', 'amount', 'elaborations' , 'final_grams', 'fullname', 'comment', 'ni', 'automatic_percentage')
         
-    @extend_schema_field(OpenApiTypes.DECIMAL)
+    @extend_schema_field(OpenApiTypes.FLOAT)
     def get_final_grams(self, obj):
-        return  obj.final_grams()
+        """
+        Return the ingredient final weight in grams as a float.
+
+        :param obj: ElaborationsProductsInThrough instance.
+        :return: Float weight in grams.
+        """
+        return float(obj.final_grams())
         
     @extend_schema_field(OpenApiTypes.STR)
     def get_fullname(self, obj):

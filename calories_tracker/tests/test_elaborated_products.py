@@ -23,6 +23,18 @@ def test_elaborated_products(self):
     post_payload=models.ElaboratedProducts.post_payload()
     ### ALWAYS ONE REGISTER TO TEST FALBACK ID
     dict_post=tests_helpers.client_post(apitestclass, client_authenticated_1, post_url, post_payload, status.HTTP_201_CREATED)
+    self.assertIsInstance(dict_post["final_amount"], float)
+
+    # Verify creating an elaborated product with nested products_in returns amounts as float
+    dict_product=tests_helpers.client_post(apitestclass, client_authenticated_1, "/api/products/", models.Products.post_payload(), status.HTTP_201_CREATED)
+    self.assertIsInstance(dict_product["amount"], float)
+    nested_payload=models.ElaboratedProducts.post_payload()
+    nested_payload["products_in"]=[{"products": dict_product["url"], "amount": 250.5}]
+    dict_ep_nested=tests_helpers.client_post(apitestclass, client_authenticated_1, post_url, nested_payload, status.HTTP_201_CREATED)
+    self.assertIsInstance(dict_ep_nested["final_amount"], float)
+    self.assertEqual(len(dict_ep_nested["products_in"]), 1)
+    self.assertIsInstance(dict_ep_nested["products_in"][0]["amount"], float)
+    self.assertIsInstance(dict_ep_nested["calories"], float)
     
     ### TEST OF CLIENT_AUTHENTICATED_1
     tests_helpers.common_actions_tests(apitestclass, client_authenticated_1, post_url, post_payload, dict_post["id"], 
