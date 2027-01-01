@@ -9,7 +9,6 @@ from pydicts.casts import dtaware2str
 from calories_tracker.paginators import PagePaginationWithTotalPages, vtabledata_options2orderby
 from calories_tracker.permissions import GroupCatalogManager
 from request_casting.request_casting import all_args_are_not_none, RequestUrl, RequestString, RequestDate, RequestBool, RequestListOfUrls, RequestInteger, RequestDtaware
-from pydicts.myjsonencoder import MyJSONEncoderDecimalsAsFloat
 from dateutil.rrule import rrule, DAILY, HOURLY
 from datetime import timedelta
 from decimal import Decimal
@@ -18,7 +17,6 @@ from django.core.management.base import CommandError
 from calories_tracker.management.commands.import_recipe import RecipeImporter
 from django.db import transaction
 from django.db.models import Count, Min, Prefetch, Sum
-from django.http import JsonResponse
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -39,7 +37,7 @@ show_queries_function
 @api_view(['GET', ])
 @permission_classes([permissions.IsAuthenticated, ])
 def CatalogManager(request):
-    return JsonResponse( request.user.groups.filter(name="CatalogManager").exists(), encoder=MyJSONEncoderDecimalsAsFloat, safe=False)
+    return Response(request.user.groups.filter(name="CatalogManager").exists())
 
 
 class CatalogModelViewSet(viewsets.ModelViewSet):
@@ -57,7 +55,7 @@ class CatalogModelViewSet(viewsets.ModelViewSet):
 @api_view(['GET', ])
 @permission_classes([permissions.IsAuthenticated, ])
 def Time(request):
-    return JsonResponse( timezone.now(), encoder=MyJSONEncoderDecimalsAsFloat, safe=False)
+    return Response(timezone.now())
     
     
 class WeightWishesViewSet(CatalogModelViewSet):
@@ -113,6 +111,14 @@ class ElaboratedProductsViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]      
     
     def get_queryset(self):
+        """
+        Return elaborated products owned by the current user.
+        On list requests, optionally filters by the `recipes` query parameter URL.
+        """
+        if self.action == "list":
+            recipes = RequestUrl(self.request, "recipes", models.Recipes)
+            if all_args_are_not_none(recipes):
+                return self.queryset.filter(user=self.request.user, recipes=recipes).order_by("name")
         return self.queryset.filter(user=self.request.user).order_by("name")
 
     def destroy(self, request, *args, **kwargs):
@@ -127,9 +133,9 @@ class ElaboratedProductsViewSet(viewsets.ModelViewSet):
             deleted_product=models.Products.hurl(request, qs[0].id)
             qs[0].delete()
         self.perform_destroy(instance)
-        #Returns url deleted elaborated_product and asociated_product
+        # Returns url deleted elaborated_product and associated product
         r={"deleted_elaborated_product": deleted_elaborated_product,  "deleted_product":deleted_product}
-        return JsonResponse(r, status=status.HTTP_200_OK)
+        return Response(r, status=status.HTTP_200_OK)
     
     
 class ElaboratedProductsProductsInThroughViewSet(viewsets.ModelViewSet):
@@ -188,6 +194,7 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
         ep.food_types=elaboration.recipes.food_types
         ep.obsolete=False
         ep.user=request.user
+        ep.recipes=elaboration.recipes
         ep.comment=_("This elaborated product was created from '{0}' recipe for {1} diners ({2}).").format(elaboration.recipes.name, elaboration.diners, dt_string)
         ep.save()
         #Adds all products_in
@@ -197,14 +204,13 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
             epi.products=rpi.products
             epi.elaborated_products=ep
             epi.save()
-        #Creates asociated product
+        # Creates associated product and returns DRF Response so Decimal amounts serialize as float
         product_associated=ep.update_associated_product()
         r={
             "elaborated_product":serializers.ElaboratedProductsSerializer(ep, context={'request': request}).data, 
             "product": serializers.ProductsSerializer(product_associated, context={'request': request}).data
         }
-        #Returns created elaborated product serialized
-        return JsonResponse(r, status=status.HTTP_200_OK)
+        return Response(r, status=status.HTTP_200_OK)
         
     @action(detail=True, methods=['POST'], name='Create a new automatic elaboration', url_path="create_automatic_elaboration", url_name='create_automatic_elaboration', permission_classes=[permissions.IsAuthenticated])
     @transaction.atomic
@@ -258,11 +264,16 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
             new.elaborations_texts.save()
         
               
-            return JsonResponse(serializers.ElaborationsSerializer(new, context={'request': request}).data, status=status.HTTP_200_OK)
+            # Return DRF Response so Decimal amounts (final_amount, amount, final_grams) serialize as float
+            return Response(serializers.ElaborationsSerializer(new, context={'request': request}).data, status=status.HTTP_200_OK)
         return Response({"detail": "Error creating automatic elaboration"}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=['POST'], name='create or update elaboration text', url_path="set_elaboration_text", url_name='set_elaboration_text', permission_classes=[permissions.IsAuthenticated])
     def set_elaboration_text(self, request, pk=None):
+        """
+        Create or update the text instructions of an elaboration and return it serialized
+        with numeric Decimal amounts encoded as floats.
+        """
         elaboration = self.get_object()
         text=RequestString(self.request, "text", "")
         if all_args_are_not_none(elaboration, text):
@@ -274,7 +285,7 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
                 elaboration_text_obj = models.ElaborationsTexts(elaborations=elaboration)
             elaboration_text_obj.text = text
             elaboration_text_obj.save()
-            return JsonResponse(serializers.ElaborationsSerializer(elaboration, context={'request': request}).data, status=status.HTTP_200_OK)
+            return Response(serializers.ElaborationsSerializer(elaboration, context={'request': request}).data, status=status.HTTP_200_OK)
         return Response({"detail": "Error setting elaboration text"}, status=status.HTTP_400_BAD_REQUEST)
             
 
@@ -531,7 +542,7 @@ class ProductsViewSet(viewsets.ModelViewSet):
                     "products_in": models.ElaboratedProductsProductsInThrough.objects.filter(products=p).count(), 
                     "meals": models.Meals.objects.filter(products=p).count(),
                 })
-            return JsonResponse( r, encoder=MyJSONEncoderDecimalsAsFloat, safe=False)
+            return Response(r)
 
     @action(detail=True, methods=['POST'], name='Transfers data from a product to other', url_path="data_transfer", url_name='data_transfer', permission_classes=[permissions.IsAuthenticated, GroupCatalogManager])
     def data_transfer(self, request, pk=None):
@@ -545,7 +556,7 @@ class ProductsViewSet(viewsets.ModelViewSet):
             for m in models.Meals.objects.filter(products=product_from):
                 m.products=product_to
                 m.save()            
-            return JsonResponse( True, encoder=MyJSONEncoderDecimalsAsFloat, safe=False)
+            return Response(True)
 
 
     @transaction.atomic
@@ -676,6 +687,7 @@ class RecipesViewSet(viewsets.ModelViewSet):
                 return Response(_("You should not pass the recipe that will remain in the list of recipes to be merged"), status=status.HTTP_400_BAD_REQUEST)
             models.RecipesLinks.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
             models.Elaborations.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
+            models.ElaboratedProducts.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
             models.Recipes.objects.filter(id__in=[recipe.id for recipe in recipes]).delete()
             main_recipe.update_last_update()
             recipes=models.Recipes.objects.get(pk=main_recipe.id)
@@ -884,7 +896,7 @@ def Settings(request):
         r['email']=request.user.email     
         r['birthday']=p.birthday
         r['male']=p.male
-        return JsonResponse( r, encoder=MyJSONEncoderDecimalsAsFloat,     safe=False)
+        return Response(r)
     elif request.method == 'POST':
         #Personal settings
         birthday=RequestDate(request,"birthday")
@@ -910,7 +922,7 @@ def Settings(request):
             r['birthday']=p.birthday
             r['male']=p.male
             
-            return JsonResponse( r, encoder=MyJSONEncoderDecimalsAsFloat,     safe=False)
+            return Response(r)
         return Response(status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -960,7 +972,7 @@ def Statistics(request):
         (_("Recipes"),  models.Recipes), 
     ):
         r.append({"name": name, "value":cls.objects.all().count()})
-    return JsonResponse(r, safe=False)
+    return Response(r)
 
 @api_view(['GET', ])
 @permission_classes([permissions.IsAuthenticated, ])
@@ -1060,4 +1072,4 @@ def Curiosities(request):
             "answer": _("My median weight is {} kg").format(median_), 
         })
         
-    return JsonResponse(r, safe=False)
+    return Response(r)
