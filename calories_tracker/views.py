@@ -111,6 +111,12 @@ class ElaboratedProductsViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]      
     
     def get_queryset(self):
+        """
+        Return elaborated products owned by the current user, optionally filtered by `recipes` URL.
+        """
+        recipes = RequestUrl(self.request, "recipes", models.Recipes)
+        if all_args_are_not_none(recipes):
+            return self.queryset.filter(user=self.request.user, recipes=recipes).order_by("name")
         return self.queryset.filter(user=self.request.user).order_by("name")
 
     def destroy(self, request, *args, **kwargs):
@@ -186,6 +192,7 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
         ep.food_types=elaboration.recipes.food_types
         ep.obsolete=False
         ep.user=request.user
+        ep.recipes=elaboration.recipes
         ep.comment=_("This elaborated product was created from '{0}' recipe for {1} diners ({2}).").format(elaboration.recipes.name, elaboration.diners, dt_string)
         ep.save()
         #Adds all products_in
@@ -678,6 +685,7 @@ class RecipesViewSet(viewsets.ModelViewSet):
                 return Response(_("You should not pass the recipe that will remain in the list of recipes to be merged"), status=status.HTTP_400_BAD_REQUEST)
             models.RecipesLinks.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
             models.Elaborations.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
+            models.ElaboratedProducts.objects.filter(recipes__in=recipes).update(recipes=main_recipe)
             models.Recipes.objects.filter(id__in=[recipe.id for recipe in recipes]).delete()
             main_recipe.update_last_update()
             recipes=models.Recipes.objects.get(pk=main_recipe.id)

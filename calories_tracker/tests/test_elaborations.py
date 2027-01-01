@@ -46,8 +46,9 @@ def test_elaborations(self):
     # Other user request automatic elaboration
     tests_helpers.client_post(self, self.client_authorized_2, dict_elaborations["url"]+ "create_automatic_elaboration/", {"diners":10}, status.HTTP_404_NOT_FOUND)
     
-    # Creates elaborated product from elaboration: verify all amount fields are returned as float
+    # Creates elaborated product from elaboration: verify all amount fields are returned as float and linked to recipe
     dict_ep_created=tests_helpers.client_post(self, self.client_authorized_1, dict_elaborations["url"]+ "create_elaborated_product/", {"diners":8}, status.HTTP_200_OK)
+    self.assertEqual(dict_ep_created["elaborated_product"]["recipes"], dict_recipes["url"])
     self.assertIsInstance(dict_ep_created["elaborated_product"]["final_amount"], float)
     self.assertIsInstance(dict_ep_created["elaborated_product"]["calories"], float)
     self.assertGreater(len(dict_ep_created["elaborated_product"]["products_in"]), 0)
@@ -55,6 +56,10 @@ def test_elaborations(self):
         self.assertIsInstance(pi["amount"], float)
     self.assertIsInstance(dict_ep_created["product"]["amount"], float)
     self.assertIsInstance(dict_ep_created["product"]["calories"], float)
+
+    # Verify reverse relationship on Recipe exposes the created elaborated product URL
+    dict_recipe_with_ep=tests_helpers.client_get(self, self.client_authorized_1, dict_recipes["url"], status.HTTP_200_OK)
+    self.assertIn(dict_ep_created["elaborated_product"]["url"], dict_recipe_with_ep["elaborated_products"])
 
     # Set elaboration text: verify amounts remain float
     dict_text=tests_helpers.client_post(self, self.client_authorized_1, dict_elaborations["url"]+ "set_elaboration_text/", {"text": "Mix and cook"}, status.HTTP_200_OK)

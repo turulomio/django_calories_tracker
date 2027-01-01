@@ -35,6 +35,39 @@ def test_elaborated_products(self):
     self.assertEqual(len(dict_ep_nested["products_in"]), 1)
     self.assertIsInstance(dict_ep_nested["products_in"][0]["amount"], float)
     self.assertIsInstance(dict_ep_nested["calories"], float)
+
+    # Verify relationship between Recipes and ElaboratedProducts (link, filter, merge, and SET_NULL on delete)
+    dict_recipe_1=tests_helpers.client_post(apitestclass, client_authenticated_1, "/api/recipes/", models.Recipes.post_payload(name="Recipe EP Link 1"), status.HTTP_201_CREATED)
+    dict_recipe_2=tests_helpers.client_post(apitestclass, client_authenticated_1, "/api/recipes/", models.Recipes.post_payload(name="Recipe EP Link 2"), status.HTTP_201_CREATED)
+    dict_ep_linked=tests_helpers.client_post(
+        apitestclass,
+        client_authenticated_1,
+        post_url,
+        models.ElaboratedProducts.post_payload(name="EP Linked to Recipe 2", recipes=dict_recipe_2["url"]),
+        status.HTTP_201_CREATED,
+    )
+    self.assertEqual(dict_ep_linked["recipes"], dict_recipe_2["url"])
+
+    # Filter elaborated_products by ?recipes=<url>
+    filtered_eps=tests_helpers.client_get(apitestclass, client_authenticated_1, f"{post_url}?recipes={dict_recipe_2['url']}", status.HTTP_200_OK)
+    self.assertEqual([ep["url"] for ep in filtered_eps], [dict_ep_linked["url"]])
+
+    # Merge recipe_2 into recipe_1: elaborated product should be reassigned to recipe_1
+    merged_recipe=tests_helpers.client_post(
+        apitestclass,
+        client_authenticated_1,
+        f"{dict_recipe_1['url']}merge/",
+        {"recipes": [dict_recipe_2["url"]]},
+        status.HTTP_200_OK,
+    )
+    self.assertIn(dict_ep_linked["url"], merged_recipe["elaborated_products"])
+    dict_ep_after_merge=tests_helpers.client_get(apitestclass, client_authenticated_1, dict_ep_linked["url"], status.HTTP_200_OK)
+    self.assertEqual(dict_ep_after_merge["recipes"], dict_recipe_1["url"])
+
+    # Delete recipe_1: elaborated product survives with recipes=None (SET_NULL)
+    tests_helpers.client_delete(apitestclass, client_authenticated_1, dict_recipe_1["url"], {}, status.HTTP_204_NO_CONTENT)
+    dict_ep_after_delete=tests_helpers.client_get(apitestclass, client_authenticated_1, dict_ep_linked["url"], status.HTTP_200_OK)
+    self.assertIsNone(dict_ep_after_delete["recipes"])
     
     ### TEST OF CLIENT_AUTHENTICATED_1
     tests_helpers.common_actions_tests(apitestclass, client_authenticated_1, post_url, post_payload, dict_post["id"], 
