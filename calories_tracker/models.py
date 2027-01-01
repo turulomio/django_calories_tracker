@@ -495,6 +495,13 @@ class ElaboratedProducts(models.Model):
     user = models.ForeignKey(User, on_delete=models.DO_NOTHING,  null=False) 
     products_in = models.ManyToManyField(Products, through='ElaboratedProductsProductsInThrough', blank=True)
     comment = models.TextField(null=False, blank=True,  default="")
+    recipes = models.ForeignKey(
+        "Recipes",
+        on_delete=models.SET_NULL,
+        related_name="elaborated_products",
+        blank=True,
+        null=True,
+    )
 
     class Meta:
         managed = True
