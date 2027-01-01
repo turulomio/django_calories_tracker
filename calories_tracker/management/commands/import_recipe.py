@@ -1566,7 +1566,7 @@ class RecipeImporter:
 
         user_products = list(
             models.Products.objects.filter(user=user, obsolete=False)
-            .select_related("companies")
+            .select_related("companies", "food_types")
             .exclude(name__isnull=True)
             .exclude(name__exact="")
             .exclude(name__regex=r"^\s*$")
@@ -1574,6 +1574,8 @@ class RecipeImporter:
         )
         if not user_products:
             return recipe_data
+
+        measures_by_id = {m.pk: m.localname() for m in models.MeasuresTypes.objects.all()}
 
         # Step 3a: Collect ALL similar candidates per ingredient (never stopping at first match)
         ingredient_candidates: dict[int, list[tuple[models.Products, float]]] = {}
@@ -1618,28 +1620,52 @@ class RecipeImporter:
         reasoning_info = ", razonamiento: sí" if effective_show_reasoning else ""
 
         system_prompt = (
-            f"Pick the single best `product_id` per ingredient in {lang_name} based on recipe context. "
-            "Return ONLY JSON `{\"selections\":[{\"index\":int,\"product_id\":int|null}]}`. "
-            "Use ONLY an ID from each ingredient's Candidates, or null if none fits."
+            f"You are a culinary product-matching assistant working in {lang_name}. "
+            "For each recipe ingredient, compare ALL of its candidate products and select the SINGLE most appropriate `product_id` "
+            "for the recipe's culinary context (dish type, cooking method, quantity, preparation notes, and food type). "
+            "Selection rules: "
+            "1) Prefer base/raw ingredients over pre-cooked or elaborated dishes unless the recipe explicitly calls for a prepared product. "
+            "2) Respect culinary qualifiers (e.g., unsalted vs salted, melting/gratin cheese, fresh vs cooked, light vs regular) when implied by the recipe. "
+            "3) Prefer standard/generic pantry items when no specific specialty or brand variant is needed. "
+            "4) Return `null` if no candidate genuinely matches the ingredient in this context; never force an unrelated product. "
+            "Return ONLY valid JSON: `{\"selections\":[{\"index\":int,\"product_id\":int|null,\"reason\":string}]}`."
         )
 
         ingredients_lines = []
         for idx, candidates in ingredient_candidates.items():
             ing = ingredients[idx]
-            cand_list_str = "; ".join(f"{prod.id}:{prod.fullname()}" for prod, _score in candidates)
+            cand_parts = []
+            for prod, score in candidates:
+                ft_label = _(prod.food_types.name) if getattr(prod, "food_types", None) else ""
+                ft_suffix = f" [{ft_label}]" if ft_label else ""
+                cand_parts.append(f"{prod.id}:{prod.fullname()}{ft_suffix} ({int(score * 100)}%)")
+            cand_list_str = "; ".join(cand_parts)
+
             ing_desc = str(ing.get("name", "")).strip()
+            ing_base = str(ing.get("product_name", "")).strip()
+            ing_amount = ing.get("amount", "")
+            raw_mid = ing.get("measure_type_id")
+            measure_label = measures_by_id.get(raw_mid, "") if isinstance(raw_mid, int) else ""
+            qty_str = f"{ing_amount} {measure_label}".strip()
             ing_comment = str(ing.get("comment", "")).strip()
-            suffix = f" ({ing_comment})" if ing_comment else ""
-            ingredients_lines.append(f"[{idx}] {ing_desc}{suffix} -> [{cand_list_str}]")
+
+            ingredients_lines.append(
+                f"- [{idx}] Ingredient: \"{ing_desc}\" | base: \"{ing_base}\" | qty: \"{qty_str}\" | notes: \"{ing_comment}\"\n"
+                f"  Candidates: [{cand_list_str}]"
+            )
 
         recipe_title = str(recipe_data.get("name", "")).strip()
         recipe_comment = str(recipe_data.get("comment", "")).strip()
-        recipe_steps = str(recipe_data.get("steps", "")).strip()[:600]
+        recipe_steps = str(recipe_data.get("steps", "")).strip()[:1200]
 
         prompt = (
-            f"Recipe: {recipe_title}. {recipe_comment}\n"
-            f"Steps: {recipe_steps}\n\n"
-            "Choose the best `product_id` from each `[idx]` candidate list (or null). Output JSON directly:\n"
+            f"Analyze the recipe context and choose the single best `product_id` from each `[idx]` candidate list (or `null` if none fits). "
+            f"Include a brief 1-sentence `reason` in {lang_name} explaining why that candidate fits best.\n\n"
+            f"Recipe context:\n"
+            f"- Title: {recipe_title}\n"
+            f"- Summary: {recipe_comment}\n"
+            f"- Steps:\n{recipe_steps}\n\n"
+            "Ingredients and candidate products (`id:name [food_type] (similarity%)`):\n"
             + "\n".join(ingredients_lines)
             + "\n"
         )
@@ -1683,8 +1709,9 @@ class RecipeImporter:
             + stage3_elapsed
         )
 
-        # Map validated selections back onto each ingredient (strictly within each ingredient's candidate IDs)
+        # Map validated selections and reasons back onto each ingredient (strictly within candidate IDs)
         selections_by_index: dict[int, int | None] = {}
+        reasons_by_index: dict[int, str] = {}
         if isinstance(selection_result, dict):
             raw_selections = selection_result.get("selections", [])
             if isinstance(raw_selections, list):
@@ -1701,6 +1728,10 @@ class RecipeImporter:
                     if parsed_idx not in ingredient_candidates:
                         continue
 
+                    reason_str = str(item.get("reason", "")).strip()
+                    if reason_str:
+                        reasons_by_index[parsed_idx] = reason_str
+
                     raw_pid = item.get("product_id")
                     if raw_pid is None:
                         selections_by_index[parsed_idx] = None
@@ -1714,15 +1745,40 @@ class RecipeImporter:
                             pass
 
         for idx, candidates in ingredient_candidates.items():
+            cand_by_id = {prod.pk: prod for prod, _score in candidates}
+            ing_label = str(ingredients[idx].get("product_name") or ingredients[idx].get("name") or "").strip()
+            reason_text = reasons_by_index.get(idx, "")
+            reason_suffix = f" | Motivo: {reason_text}" if reason_text else ""
+
             if idx in selections_by_index:
                 chosen_id = selections_by_index[idx]
                 ingredients[idx]["product_id"] = chosen_id
+                if chosen_id is not None and chosen_id in cand_by_id:
+                    print(
+                        f"  [Selección][{idx}] '{ing_label}' -> ID {chosen_id}: '{cand_by_id[chosen_id].fullname()}'{reason_suffix}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [Selección][{idx}] '{ing_label}' -> null (descartado por contexto){reason_suffix}",
+                        flush=True,
+                    )
             else:
                 # Defensive fallback if LLM omitted an index: only pick top candidate if >= strict threshold
                 top_prod, top_score = candidates[0]
-                ingredients[idx]["product_id"] = (
-                    top_prod.pk if top_score >= ProductMatcher.get_confidence_threshold() else None
-                )
+                fallback_id = top_prod.pk if top_score >= ProductMatcher.get_confidence_threshold() else None
+                ingredients[idx]["product_id"] = fallback_id
+                if fallback_id is not None:
+                    print(
+                        f"  [Selección][{idx}] '{ing_label}' -> ID {fallback_id}: '{top_prod.fullname()}' "
+                        f"(fallback por similitud {int(top_score * 100)}%)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [Selección][{idx}] '{ing_label}' -> null (sin selección ni umbral suficiente)",
+                        flush=True,
+                    )
 
         print(
             f"[Ollama][Paso 3/3 - Selección contextual] ✓ Selección completada para "

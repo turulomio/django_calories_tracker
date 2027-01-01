@@ -1070,7 +1070,11 @@ def test_multi_candidate_contextual_product_selection(self):
 
     mock_selection_response = {
         "selections": [
-            {"index": 0, "product_id": butter_unsalted.pk},
+            {
+                "index": 0,
+                "product_id": butter_unsalted.pk,
+                "reason": "La receta de bizcocho especifica mantequilla sin sal.",
+            },
         ]
     }
     captured_stdout = io.StringIO()
@@ -1089,10 +1093,12 @@ def test_multi_candidate_contextual_product_selection(self):
         self.assertIn(f"{butter_pascual.pk}:Mantequilla (PascualCtx)", stage3_prompt)
         self.assertNotIn(str(butter_other_user.pk), stage3_prompt)
         self.assertIn("Bizcocho de Mantequilla sin Sal", stage3_prompt)
+        self.assertIn("60 Gramos", stage3_prompt)
 
     self.assertEqual(updated["ingredients"][0]["product_id"], butter_unsalted.pk)
     self.assertIsNone(updated["ingredients"][1]["product_id"])
     self.assertIsNotNone(importer.phase_timings["phase3_product_selection_seconds"])
+    self.assertIn("Motivo: La receta de bizcocho especifica mantequilla sin sal.", captured_stdout.getvalue())
 
 
 
