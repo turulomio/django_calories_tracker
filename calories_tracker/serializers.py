@@ -162,28 +162,62 @@ class ElaboratedProductsSerializer(serializers.HyperlinkedModelSerializer):
         
          
     def update(self, instance, validated_data):
+        """
+        Update an ElaboratedProducts instance and synchronize its associated product.
+
+        When `products_in` is omitted (e.g. partial PATCH updating only `recipes` or metadata),
+        existing `ElaboratedProductsProductsInThrough` rows are preserved untouched.
+        When `products_in` is provided, matching rows are updated in place (preserving their IDs),
+        new rows are created, and only removed rows are deleted.
+        """
         data=self.context.get("request").data
         validated_data['user']=instance.user
         validated_data['last']=timezone.now()
         
         updated=serializers.HyperlinkedModelSerializer.update(self, instance, validated_data)
         updated.save()
-        
-        #Delete all
-        qs=models.ElaboratedProductsProductsInThrough.objects.filter(elaborated_products=updated)
-        if len(qs)>0:
-            qs.delete()
 
-        #Create all new
+        # Only synchronize products_in when explicitly included in the request payload
         if "products_in" in data:
+            existing_rows = list(
+                models.ElaboratedProductsProductsInThrough.objects.filter(elaborated_products=updated)
+            )
+            existing_by_id = {row.pk: row for row in existing_rows}
+            kept_ids = set()
+
             for d in data["products_in"]:
-                th=models.ElaboratedProductsProductsInThrough()
-                th.amount=d["amount"]
-                th.products=object_from_url(d["products"], models.Products)
-                th.elaborated_products=updated
+                product = object_from_url(d["products"], models.Products)
+                th = None
+
+                # 1. Match existing row by explicit id if provided
+                raw_id = d.get("id")
+                if raw_id is not None and raw_id in existing_by_id and raw_id not in kept_ids:
+                    th = existing_by_id[raw_id]
+                else:
+                    # 2. Otherwise match an unused existing row for the same product
+                    for row in existing_rows:
+                        if row.pk not in kept_ids and row.products_id == product.pk:
+                            th = row
+                            break
+
+                if th is None:
+                    th = models.ElaboratedProductsProductsInThrough(elaborated_products=updated)
+
+                th.products = product
+                th.amount = d["amount"]
                 th.save()
+                kept_ids.add(th.pk)
+
+            # Delete only rows that were removed from products_in
+            removed_ids = [row.pk for row in existing_rows if row.pk not in kept_ids]
+            if removed_ids:
+                models.ElaboratedProductsProductsInThrough.objects.filter(pk__in=removed_ids).delete()
+
+        # Clear cached products_in if present so associated product recalculates from updated rows
+        if hasattr(updated, "_products_in"):
+            delattr(updated, "_products_in")
+
         updated.save()
-        
         updated.update_associated_product()
         return updated
         

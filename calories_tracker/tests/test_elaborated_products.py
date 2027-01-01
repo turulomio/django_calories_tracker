@@ -68,6 +68,33 @@ def test_elaborated_products(self):
     tests_helpers.client_delete(apitestclass, client_authenticated_1, dict_recipe_1["url"], {}, status.HTTP_204_NO_CONTENT)
     dict_ep_after_delete=tests_helpers.client_get(apitestclass, client_authenticated_1, dict_ep_linked["url"], status.HTTP_200_OK)
     self.assertIsNone(dict_ep_after_delete["recipes"])
+
+    # Verify PATCH assigning a recipe to an existing elaborated product preserves products_in IDs,
+    # and PATCH updating products_in updates existing rows in place instead of deleting/recreating them
+    dict_recipe_3=tests_helpers.client_post(apitestclass, client_authenticated_1, "/api/recipes/", models.Recipes.post_payload(name="Recipe Late Assign"), status.HTTP_201_CREATED)
+    orig_pi_id=dict_ep_nested["products_in"][0]["id"]
+    resp_patched_recipe=client_authenticated_1.patch(
+        dict_ep_nested["url"],
+        {"recipes": dict_recipe_3["url"]},
+        format="json",
+    )
+    self.assertEqual(resp_patched_recipe.status_code, status.HTTP_200_OK)
+    dict_ep_patched_recipe=loads(resp_patched_recipe.content)
+    self.assertEqual(dict_ep_patched_recipe["recipes"], dict_recipe_3["url"])
+    self.assertEqual(len(dict_ep_patched_recipe["products_in"]), 1)
+    self.assertEqual(dict_ep_patched_recipe["products_in"][0]["id"], orig_pi_id)
+    self.assertEqual(dict_ep_patched_recipe["products_in"][0]["amount"], 250.5)
+
+    resp_patched_pi=client_authenticated_1.patch(
+        dict_ep_nested["url"],
+        {"products_in": [{"id": orig_pi_id, "products": dict_product["url"], "amount": 500.25}]},
+        format="json",
+    )
+    self.assertEqual(resp_patched_pi.status_code, status.HTTP_200_OK)
+    dict_ep_patched_pi=loads(resp_patched_pi.content)
+    self.assertEqual(len(dict_ep_patched_pi["products_in"]), 1)
+    self.assertEqual(dict_ep_patched_pi["products_in"][0]["id"], orig_pi_id)
+    self.assertEqual(dict_ep_patched_pi["products_in"][0]["amount"], 500.25)
     
     ### TEST OF CLIENT_AUTHENTICATED_1
     tests_helpers.common_actions_tests(apitestclass, client_authenticated_1, post_url, post_payload, dict_post["id"], 
