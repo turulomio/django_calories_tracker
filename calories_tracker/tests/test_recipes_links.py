@@ -1,4 +1,6 @@
 from base64 import b64encode
+import io
+from PIL import Image
 from calories_tracker import models
 from . import tests_helpers, CaloriesTrackerAPITestCase
 from datetime import date, timedelta
@@ -20,9 +22,16 @@ def test_recipes_links(self):
     tests_helpers.client_get(self, self.client_authorized_1, f"/api/recipes_links/?recipes={dict_recipe['url']}", status.HTTP_200_OK)
     tests_helpers.client_get(self, self.client_authorized_1, "/api/recipes_links/?recipes=rrrr", status.HTTP_200_OK)
     
-    # Create recipe link with an initial image and verify updating the image via PUT/PATCH
-    img_bytes_1 = b"\x89PNG\r\n\x1a\ninitial_image_bytes"
-    img_bytes_2 = b"\xff\xd8\xff\xe0updated_jpeg_image_bytes_longer"
+    # Create recipe link with a real PNG image (red) and verify updating it to a blue JPEG
+    # actually regenerates the thumbnail returned by /api/files/<id>/thumbnail/
+    buf_red = io.BytesIO()
+    Image.new("RGB", (120, 120), (255, 0, 0)).save(buf_red, format="PNG")
+    img_bytes_1 = buf_red.getvalue()
+
+    buf_blue = io.BytesIO()
+    Image.new("RGB", (120, 120), (0, 0, 255)).save(buf_blue, format="JPEG")
+    img_bytes_2 = buf_blue.getvalue()
+
     payload_with_img = models.RecipesLinks.post_payload(recipes=dict_recipe["url"])
     payload_with_img["content"] = b64encode(img_bytes_1).decode("utf-8")
     payload_with_img["mime"] = "image/png"
@@ -31,11 +40,12 @@ def test_recipes_links(self):
     self.assertEqual(dict_rl["files"]["size"], len(img_bytes_1))
     self.assertEqual(dict_rl["files"]["mime"], "image/png")
 
-    # Seed a cached thumbnail and replace the image via PUT
-    file_obj = models.Files.objects.get(pk=dict_rl["files"]["id"])
-    file_obj.thumbnail = b"old_cached_thumb"
-    file_obj.save()
+    # Fetch initial thumbnail (triggers PreviewManager generation & caching)
+    thumb_1 = tests_helpers.client_get(self, self.client_authorized_1, dict_rl["files"]["url_thumbnail"], status.HTTP_200_OK)
+    self.assertTrue(thumb_1.startswith("data:image/jpeg;base64,"))
 
+    # Replace the image via PUT and verify thumbnail is regenerated (not stale PreviewManager cache)
+    file_obj = models.Files.objects.get(pk=dict_rl["files"]["id"])
     update_payload = models.RecipesLinks.post_payload(recipes=dict_recipe["url"], description="Updated image description")
     update_payload["content"] = b64encode(img_bytes_2).decode("utf-8")
     update_payload["mime"] = "image/jpeg"
@@ -47,6 +57,10 @@ def test_recipes_links(self):
     file_obj.refresh_from_db()
     self.assertEqual(bytes(file_obj.content), img_bytes_2)
     self.assertIsNone(file_obj.thumbnail)
+
+    thumb_2 = tests_helpers.client_get(self, self.client_authorized_1, dict_rl_updated["files"]["url_thumbnail"], status.HTTP_200_OK)
+    self.assertTrue(thumb_2.startswith("data:image/jpeg;base64,"))
+    self.assertNotEqual(thumb_1, thumb_2)
 
     # Metadata-only PATCH (or empty content) must preserve existing image
     resp_patch = self.client_authorized_1.patch(dict_rl["url"], {"description": "Metadata only", "content": ""}, format="json")

@@ -4,7 +4,8 @@
 # Meals and elaborated_products reference to products
 
 from base64 import b64encode
-from calories_tracker import commons
+import hashlib
+import os
 from calories_tracker import commons
 from calories_tracker.reusing.decorators import ptimeit
 from datetime import date, timedelta,  datetime
@@ -44,19 +45,42 @@ class Files(models.Model):
         return naturalsize(self.size, binary=True)
 
     
-    ##Function to get and create thumbnail if it doesn't exist
     def get_thumbnail(self):
+        """
+        Return the cached JPEG thumbnail bytes for this file, generating and persisting
+        it via `PreviewManager` if missing or invalidated.
+
+        Uses a content hash in the temporary filename and `force=True` so `PreviewManager`
+        never serves a stale cached preview after `self.content` is updated for the same `id`.
+
+        :return: JPEG thumbnail bytes.
+        """
         if self.thumbnail is None or bytes(self.thumbnail)==b"from_migration_i_will_be_regenerated":
-            filename=f"{settings.TMPDIR}/files_{self.id}"
-            with open(filename, "wb") as f:
-                f.write(self.content)
+            raw_content = bytes(self.content)
+            content_hash = hashlib.sha256(raw_content).hexdigest()[:16]
+            filename = f"{settings.TMPDIR}/files_{self.id}_{content_hash}"
+            try:
+                with open(filename, "wb") as f:
+                    f.write(raw_content)
 
-            manager = PreviewManager(settings.TMPDIR_PREVIEW_CACHE, create_folder= False)
-            path_to_preview_image = manager.get_jpeg_preview(filename, width=100, height=100, page=0)
+                manager = PreviewManager(settings.TMPDIR_PREVIEW_CACHE, create_folder=True)
+                path_to_preview_image = manager.get_jpeg_preview(
+                    filename,
+                    width=100,
+                    height=100,
+                    page=0,
+                    force=True,
+                )
 
-            with open(path_to_preview_image, "rb") as f:
-                self.thumbnail=f.read()
-                self.save()
+                with open(path_to_preview_image, "rb") as f:
+                    self.thumbnail = f.read()
+                self.save(update_fields=["thumbnail"])
+            finally:
+                if os.path.exists(filename):
+                    try:
+                        os.remove(filename)
+                    except OSError:
+                        pass
         return self.thumbnail
  
     def get_b64_thumbnail(self):
