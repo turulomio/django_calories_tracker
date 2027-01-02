@@ -1,56 +1,3 @@
-from base64 import b64decode
-
-
-def _decode_base64_file(raw_content: str, raw_mime: str | None = None) -> tuple[bytes, str | None]:
-    """
-    Decode a Base64-encoded file payload, supporting both raw Base64 strings and
-    `data:<mime>;base64,<payload>` data URLs.
-
-    :param raw_content: Base64 string or data URL.
-    :param raw_mime: Optional explicit MIME type sent alongside the content.
-    :return: Tuple of `(decoded_bytes, resolved_mime)`.
-    """
-    content_str = raw_content.strip()
-    detected_mime = raw_mime
-    if content_str.startswith("data:") and ";base64," in content_str:
-        header, content_str = content_str.split(";base64,", 1)
-        if not detected_mime:
-            detected_mime = header[len("data:"):].strip() or None
-    return b64decode(content_str.encode("utf-8")), detected_mime
-
-
-def _save_or_update_file(
-    existing_file: models.Files | None,
-    raw_content: str | None,
-    raw_mime: str | None,
-    user,
-) -> models.Files | None:
-    """
-    Create or update a `Files` record from a Base64 content string.
-
-    Clears any cached `thumbnail` when replacing an existing file's content so the
-    thumbnail is regenerated from the updated image. Returns `existing_file` unchanged
-    if `raw_content` is `None` or empty.
-
-    :param existing_file: Existing `models.Files` instance or `None`.
-    :param raw_content: Base64 string (or data URL) with the new file content.
-    :param raw_mime: Optional MIME type for the new file.
-    :param user: Owner `User` instance.
-    :return: Created/updated `models.Files` instance, or `existing_file` if no content provided.
-    """
-    if raw_content is None or not str(raw_content).strip():
-        return existing_file
-
-    decoded_bytes, resolved_mime = _decode_base64_file(str(raw_content), raw_mime)
-    file_obj = existing_file if existing_file is not None else models.Files()
-    # Clear cached thumbnail so it is regenerated from the new content
-    file_obj.thumbnail = None
-    file_obj.content = decoded_bytes
-    file_obj.size = len(decoded_bytes)
-    file_obj.mime = resolved_mime or file_obj.mime or "application/octet-stream"
-    file_obj.user = user
-    file_obj.save()
-    return file_obj
 from rest_framework import serializers
 #from django.core.exceptions import ValidationError
 from django.utils import timezone
@@ -502,7 +449,7 @@ class PotsSerializer(serializers.HyperlinkedModelSerializer):
         created=serializers.HyperlinkedModelSerializer.create(self,  validated_data)
         raw_content = request.data.get("photo_content") if "photo_content" in request.data else request.data.get("content")
         raw_mime = request.data.get("photo_mime") if "photo_mime" in request.data else request.data.get("mime")
-        created.photo = _save_or_update_file(None, raw_content, raw_mime, request.user)
+        created.photo = models.Files.save_or_update_from_base64(None, raw_content, raw_mime, request.user)
         created.save()
         return created
 
@@ -516,7 +463,7 @@ class PotsSerializer(serializers.HyperlinkedModelSerializer):
         updated=serializers.HyperlinkedModelSerializer.update(self, instance, validated_data)
         raw_content = request.data.get("photo_content") if "photo_content" in request.data else request.data.get("content")
         raw_mime = request.data.get("photo_mime") if "photo_mime" in request.data else request.data.get("mime")
-        updated.photo = _save_or_update_file(instance.photo, raw_content, raw_mime, request.user)
+        updated.photo = models.Files.save_or_update_from_base64(instance.photo, raw_content, raw_mime, request.user)
         updated.save()
         return updated
 
@@ -652,7 +599,7 @@ class RecipesLinksSerializer(serializers.HyperlinkedModelSerializer):
         created=serializers.HyperlinkedModelSerializer.create(self,  validated_data)
         raw_content = request.data.get("content") if "content" in request.data else request.data.get("photo_content")
         raw_mime = request.data.get("mime") if "mime" in request.data else request.data.get("photo_mime")
-        created.files = _save_or_update_file(None, raw_content, raw_mime, request.user)
+        created.files = models.Files.save_or_update_from_base64(None, raw_content, raw_mime, request.user)
         created.save()
         created.recipes.last=timezone.now()
         created.recipes.save()
@@ -668,7 +615,7 @@ class RecipesLinksSerializer(serializers.HyperlinkedModelSerializer):
         updated=serializers.HyperlinkedModelSerializer.update(self, instance, validated_data)
         raw_content = request.data.get("content") if "content" in request.data else request.data.get("photo_content")
         raw_mime = request.data.get("mime") if "mime" in request.data else request.data.get("photo_mime")
-        updated.files = _save_or_update_file(instance.files, raw_content, raw_mime, request.user)
+        updated.files = models.Files.save_or_update_from_base64(instance.files, raw_content, raw_mime, request.user)
         updated.save()
         updated.recipes.last=timezone.now()
         updated.recipes.save()

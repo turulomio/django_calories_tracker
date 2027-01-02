@@ -5,6 +5,7 @@
 
 from base64 import b64encode
 from calories_tracker import commons
+from calories_tracker import commons
 from calories_tracker.reusing.decorators import ptimeit
 from datetime import date, timedelta,  datetime
 from decimal import Decimal
@@ -76,6 +77,41 @@ class Files(models.Model):
 
     def url_content(self, request):
         return request.build_absolute_uri(reverse('files-detail', args=(self.id, )))+"content/"
+
+    @classmethod
+    def save_or_update_from_base64(
+        cls,
+        existing_file: "Files | None",
+        raw_content: str | None,
+        raw_mime: str | None,
+        user: User,
+    ) -> "Files | None":
+        """
+        Create or update a `Files` record from a Base64 string or `data:` URL.
+
+        Clears any cached `thumbnail` when replacing an existing file's content so the
+        thumbnail is regenerated from the updated image. Returns `existing_file` unchanged
+        if `raw_content` is `None` or empty.
+
+        :param existing_file: Existing `Files` instance or `None`.
+        :param raw_content: Base64 string (or data URL) with the new file content.
+        :param raw_mime: Optional MIME type for the new file.
+        :param user: Owner `User` instance.
+        :return: Created/updated `Files` instance, or `existing_file` if no content provided.
+        """
+        if raw_content is None or not str(raw_content).strip():
+            return existing_file
+
+        decoded_bytes, resolved_mime = commons.decode_base64_file(str(raw_content), raw_mime)
+        file_obj = existing_file if existing_file is not None else cls()
+        # Clear cached thumbnail so it is regenerated from the new content
+        file_obj.thumbnail = None
+        file_obj.content = decoded_bytes
+        file_obj.size = len(decoded_bytes)
+        file_obj.mime = resolved_mime or file_obj.mime or "application/octet-stream"
+        file_obj.user = user
+        file_obj.save()
+        return file_obj
         
 
 class Activities(models.Model):

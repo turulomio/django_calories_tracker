@@ -1,3 +1,4 @@
+from base64 import b64encode
 from django.test import TestCase
 from calories_tracker import commons
 
@@ -64,3 +65,22 @@ class CommonsFunctionsTest(TestCase):
         arr6 = [-1, 0, 1]
         expected6 = "-1, 0, 1"
         self.assertEqual(commons.list_of_integers2string(arr6), expected6)
+
+    def test_decode_base64_file(self):
+        """
+        Test decoding raw Base64 strings and `data:<mime>;base64,...` data URLs.
+        """
+        raw = b"sample image bytes"
+        b64 = b64encode(raw).decode("utf-8")
+
+        decoded, mime = commons.decode_base64_file(b64, "image/png")
+        self.assertEqual(decoded, raw)
+        self.assertEqual(mime, "image/png")
+
+        decoded_url, mime_url = commons.decode_base64_file(f"data:image/jpeg;base64,{b64}")
+        self.assertEqual(decoded_url, raw)
+        self.assertEqual(mime_url, "image/jpeg")
+
+        decoded_override, mime_override = commons.decode_base64_file(f"data:image/jpeg;base64,{b64}", "image/webp")
+        self.assertEqual(decoded_override, raw)
+        self.assertEqual(mime_override, "image/webp")
