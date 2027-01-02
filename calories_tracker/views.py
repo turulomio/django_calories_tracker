@@ -163,9 +163,14 @@ class ElaborationsViewSet(viewsets.ModelViewSet):
     
     
     def get_queryset(self):
-        recipes=RequestUrl(self.request, "recipes", models.Recipes)
-        if all_args_are_not_none(recipes):
-            return self.queryset.filter(recipes=recipes, recipes__user=self.request.user)
+        """
+        Return recipe links owned by the current user.
+        On list requests, optionally filters by the `recipes` query parameter URL.
+        """
+        if self.action == "list":
+            recipes=RequestUrl(self.request, "recipes", models.Recipes)
+            if all_args_are_not_none(recipes):
+                return self.queryset.filter(recipes=recipes, recipes__user=self.request.user)
         return self.queryset.filter(recipes__user=self.request.user)
 
     def destroy(self, request, *args, **kwargs):
@@ -839,9 +844,14 @@ class RecipesLinksViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        recipes=RequestUrl(self.request, "recipes", models.Recipes)
-        if all_args_are_not_none(recipes):
-            return self.queryset.filter(recipes=recipes, recipes__user=self.request.user)
+        """
+        Return recipe links owned by the current user.
+        On list requests, optionally filters by the `recipes` query parameter URL.
+        """
+        if self.action == "list":
+            recipes=RequestUrl(self.request, "recipes", models.Recipes)
+            if all_args_are_not_none(recipes):
+                return self.queryset.filter(recipes=recipes, recipes__user=self.request.user)
         return self.queryset.filter(recipes__user=self.request.user)
 
     def destroy(self, request, *args, **kwargs):

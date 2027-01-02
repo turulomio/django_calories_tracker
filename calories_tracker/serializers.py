@@ -1,4 +1,3 @@
-from base64 import b64decode
 from rest_framework import serializers
 #from django.core.exceptions import ValidationError
 from django.utils import timezone
@@ -442,36 +441,29 @@ class PotsSerializer(serializers.HyperlinkedModelSerializer):
         return  obj.volume()
 
     def create(self, validated_data):
+        """
+        Create a `Pots` instance and optionally attach an uploaded Base64 photo.
+        """
         request=self.context.get("request")
         validated_data['user']=request.user
         created=serializers.HyperlinkedModelSerializer.create(self,  validated_data)
-        if 'photo_content' in request.data and request.data['photo_content'] is not None:
-            f=models.Files()
-            f.content=b64decode(request.data['photo_content'].encode('utf-8'))
-            f.size=len(f.content)
-            f.mime=request.data["photo_mime"]
-            f.user=request.user
-            f.save()
-            created.photo=f
+        raw_content = request.data.get("photo_content") if "photo_content" in request.data else request.data.get("content")
+        raw_mime = request.data.get("photo_mime") if "photo_mime" in request.data else request.data.get("mime")
+        created.photo = models.Files.save_or_update_from_base64(None, raw_content, raw_mime, request.user)
         created.save()
         return created
 
     def update(self, instance, validated_data):
+        """
+        Update a `Pots` instance and create or replace its associated photo when
+        `photo_content` (or `content`) is provided in the request payload.
+        """
         request=self.context.get("request")
-        validated_data['user']=self.context.get("request").user
+        validated_data['user']=request.user
         updated=serializers.HyperlinkedModelSerializer.update(self, instance, validated_data)
-        if 'photo_content' in request.data and request.data['photo_content'] is not None:# There is photo data
-            if instance.photo is None:
-                f=models.Files()
-            else:
-                f=instance.photo
-            f.thumbnail=None #Erases old thumbnail
-            f.content=b64decode(request.data['photo_content'].encode('utf-8'))
-            f.size=len(f.content)
-            f.mime=request.data["photo_mime"]
-            f.user=request.user
-            f.save()
-            updated.photo=f
+        raw_content = request.data.get("photo_content") if "photo_content" in request.data else request.data.get("content")
+        raw_mime = request.data.get("photo_mime") if "photo_mime" in request.data else request.data.get("mime")
+        updated.photo = models.Files.save_or_update_from_base64(instance.photo, raw_content, raw_mime, request.user)
         updated.save()
         return updated
 
@@ -600,27 +592,31 @@ class RecipesLinksSerializer(serializers.HyperlinkedModelSerializer):
         fields = ('url', 'id', 'datetime', 'description', 'type', 'link', 'recipes', 'files')
         
     def create(self, validated_data):
+        """
+        Create a `RecipesLinks` instance and optionally attach an uploaded Base64 file/image.
+        """
         request = self.context.get("request")
-        ## Converts base 64 string to  bytes
         created=serializers.HyperlinkedModelSerializer.create(self,  validated_data)
-        
-        
-        if "content" in request.data and request.data['content'] is not None:
-            f=models.Files()
-            f.content=b64decode(request.data['content'].encode('utf-8'))
-            f.size=len(f.content)
-            f.mime=request.data["mime"]
-            f.user=request.user
-            f.save()
-            created.files=f
+        raw_content = request.data.get("content") if "content" in request.data else request.data.get("photo_content")
+        raw_mime = request.data.get("mime") if "mime" in request.data else request.data.get("photo_mime")
+        created.files = models.Files.save_or_update_from_base64(None, raw_content, raw_mime, request.user)
         created.save()
         created.recipes.last=timezone.now()
         created.recipes.save()
         return created
     
-    ## Update doesn't update blob, only changes metadata
     def update(self, instance, validated_data):
+        """
+        Update a `RecipesLinks` instance, replacing or creating its associated `Files`
+        image/blob when `content` (or `photo_content`) is provided, while preserving the
+        existing file on metadata-only updates.
+        """
+        request = self.context.get("request")
         updated=serializers.HyperlinkedModelSerializer.update(self, instance, validated_data)
+        raw_content = request.data.get("content") if "content" in request.data else request.data.get("photo_content")
+        raw_mime = request.data.get("mime") if "mime" in request.data else request.data.get("photo_mime")
+        updated.files = models.Files.save_or_update_from_base64(instance.files, raw_content, raw_mime, request.user)
+        updated.save()
         updated.recipes.last=timezone.now()
         updated.recipes.save()
         return updated

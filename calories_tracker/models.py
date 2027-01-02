@@ -4,6 +4,8 @@
 # Meals and elaborated_products reference to products
 
 from base64 import b64encode
+import hashlib
+import os
 from calories_tracker import commons
 from calories_tracker.reusing.decorators import ptimeit
 from datetime import date, timedelta,  datetime
@@ -43,19 +45,42 @@ class Files(models.Model):
         return naturalsize(self.size, binary=True)
 
     
-    ##Function to get and create thumbnail if it doesn't exist
     def get_thumbnail(self):
+        """
+        Return the cached JPEG thumbnail bytes for this file, generating and persisting
+        it via `PreviewManager` if missing or invalidated.
+
+        Uses a content hash in the temporary filename and `force=True` so `PreviewManager`
+        never serves a stale cached preview after `self.content` is updated for the same `id`.
+
+        :return: JPEG thumbnail bytes.
+        """
         if self.thumbnail is None or bytes(self.thumbnail)==b"from_migration_i_will_be_regenerated":
-            filename=f"{settings.TMPDIR}/files_{self.id}"
-            with open(filename, "wb") as f:
-                f.write(self.content)
+            raw_content = bytes(self.content)
+            content_hash = hashlib.sha256(raw_content).hexdigest()[:16]
+            filename = f"{settings.TMPDIR}/files_{self.id}_{content_hash}"
+            try:
+                with open(filename, "wb") as f:
+                    f.write(raw_content)
 
-            manager = PreviewManager(settings.TMPDIR_PREVIEW_CACHE, create_folder= False)
-            path_to_preview_image = manager.get_jpeg_preview(filename, width=100, height=100, page=0)
+                manager = PreviewManager(settings.TMPDIR_PREVIEW_CACHE, create_folder=True)
+                path_to_preview_image = manager.get_jpeg_preview(
+                    filename,
+                    width=100,
+                    height=100,
+                    page=0,
+                    force=True,
+                )
 
-            with open(path_to_preview_image, "rb") as f:
-                self.thumbnail=f.read()
-                self.save()
+                with open(path_to_preview_image, "rb") as f:
+                    self.thumbnail = f.read()
+                self.save(update_fields=["thumbnail"])
+            finally:
+                if os.path.exists(filename):
+                    try:
+                        os.remove(filename)
+                    except OSError:
+                        pass
         return self.thumbnail
  
     def get_b64_thumbnail(self):
@@ -76,6 +101,41 @@ class Files(models.Model):
 
     def url_content(self, request):
         return request.build_absolute_uri(reverse('files-detail', args=(self.id, )))+"content/"
+
+    @classmethod
+    def save_or_update_from_base64(
+        cls,
+        existing_file: "Files | None",
+        raw_content: str | None,
+        raw_mime: str | None,
+        user: User,
+    ) -> "Files | None":
+        """
+        Create or update a `Files` record from a Base64 string or `data:` URL.
+
+        Clears any cached `thumbnail` when replacing an existing file's content so the
+        thumbnail is regenerated from the updated image. Returns `existing_file` unchanged
+        if `raw_content` is `None` or empty.
+
+        :param existing_file: Existing `Files` instance or `None`.
+        :param raw_content: Base64 string (or data URL) with the new file content.
+        :param raw_mime: Optional MIME type for the new file.
+        :param user: Owner `User` instance.
+        :return: Created/updated `Files` instance, or `existing_file` if no content provided.
+        """
+        if raw_content is None or not str(raw_content).strip():
+            return existing_file
+
+        decoded_bytes, resolved_mime = commons.decode_base64_file(str(raw_content), raw_mime)
+        file_obj = existing_file if existing_file is not None else cls()
+        # Clear cached thumbnail so it is regenerated from the new content
+        file_obj.thumbnail = None
+        file_obj.content = decoded_bytes
+        file_obj.size = len(decoded_bytes)
+        file_obj.mime = resolved_mime or file_obj.mime or "application/octet-stream"
+        file_obj.user = user
+        file_obj.save()
+        return file_obj
         
 
 class Activities(models.Model):
